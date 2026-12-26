@@ -1727,11 +1727,18 @@ impl Engine {
 
     pub fn pause_graph(&self, principal: &Principal, graph_id: &str) -> DscrResult<bool> {
         let _ = self.get_graph_for_principal(principal, graph_id)?;
-        self.paused_graphs.lock().unwrap().insert(graph_id.to_string());
+        self.paused_graphs
+            .lock()
+            .unwrap()
+            .insert(graph_id.to_string());
         Ok(true)
     }
 
-    pub fn resume_graph(self: &Arc<Self>, principal: &Principal, graph_id: &str) -> DscrResult<bool> {
+    pub fn resume_graph(
+        self: &Arc<Self>,
+        principal: &Principal,
+        graph_id: &str,
+    ) -> DscrResult<bool> {
         let _ = self.get_graph_for_principal(principal, graph_id)?;
         self.paused_graphs.lock().unwrap().remove(graph_id);
         self.pump_ready_queue();

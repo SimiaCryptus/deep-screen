@@ -2290,7 +2290,15 @@ async fn serve_root_ui(
         return resp;
     }
     if let Some(ref def_id) = state.default_ui {
-        return render_plugin_asset(&state, def_id, uri.path().trim_start_matches('/'));
+        let rel = uri.path().trim_start_matches('/');
+        if state.plugins.resolve_asset(def_id, rel).is_some() {
+            return render_plugin_asset(&state, def_id, rel);
+        }
+        // Fallback for exact embedded UI static assets (e.g. /assets/* or /logo.svg)
+        if let Some((mime, bytes)) = lookup_embedded_asset(uri.path()) {
+            return (StatusCode::OK, [(header::CONTENT_TYPE, mime)], bytes).into_response();
+        }
+        return StatusCode::NOT_FOUND.into_response();
     }
     render_embedded_ui_path(uri.path())
 }
@@ -3044,13 +3052,20 @@ mod tests {
 
         // 1. OTP exchange on /plugins/cbuild/ preserves the plugin path and sets root cookie
         let otp_resp = no_redirect
-            .get(format!("{base}/plugins/cbuild/?otp={startup_otp}&view=mission"))
+            .get(format!(
+                "{base}/plugins/cbuild/?otp={startup_otp}&view=mission"
+            ))
             .send()
             .await
             .unwrap();
         assert_eq!(otp_resp.status(), reqwest::StatusCode::SEE_OTHER);
         assert_eq!(
-            otp_resp.headers().get(header::LOCATION).unwrap().to_str().unwrap(),
+            otp_resp
+                .headers()
+                .get(header::LOCATION)
+                .unwrap()
+                .to_str()
+                .unwrap(),
             "/plugins/cbuild/?view=mission"
         );
         let set_cookie = otp_resp
@@ -3069,7 +3084,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(html_resp.status(), reqwest::StatusCode::OK);
-        assert!(html_resp.headers().get(header::CONTENT_SECURITY_POLICY).is_some());
+        assert!(html_resp
+            .headers()
+            .get(header::CONTENT_SECURITY_POLICY)
+            .is_some());
         assert!(html_resp.text().await.unwrap().contains("cbuild plugin"));
 
         let rep_resp = no_redirect
@@ -3089,7 +3107,11 @@ mod tests {
         assert_eq!(trav.status(), reqwest::StatusCode::NOT_FOUND);
 
         // 4. Built-in UI remains reachable at /_dscr/ even with default_ui=cbuild
-        let dscr_resp = no_redirect.get(format!("{base}/_dscr/")).send().await.unwrap();
+        let dscr_resp = no_redirect
+            .get(format!("{base}/_dscr/"))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(dscr_resp.status(), reqwest::StatusCode::OK);
 
         // 5. Authenticated plugin UI can list plugins and submit a bulk DAG with locks

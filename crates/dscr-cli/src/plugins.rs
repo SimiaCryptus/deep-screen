@@ -83,10 +83,6 @@ pub struct PluginRegistry {
 }
 
 impl PluginRegistry {
-    pub fn empty() -> Self {
-        Self::default()
-    }
-
     pub fn load(specs: &[String]) -> Result<Self> {
         let mut reg = Self::default();
         for spec in specs {
@@ -102,10 +98,6 @@ impl PluginRegistry {
 
     pub fn get(&self, id: &str) -> Option<&MountedPlugin> {
         self.by_id.get(id)
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.order.is_empty()
     }
 
     pub fn list_info(&self, default_ui: Option<&str>) -> Vec<PluginInfo> {

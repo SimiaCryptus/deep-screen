@@ -641,7 +641,11 @@ impl Store {
         })
     }
 
-    pub fn list_graph_ids_recent(&self, workspace: Option<&str>, limit: usize) -> DscrResult<Vec<String>> {
+    pub fn list_graph_ids_recent(
+        &self,
+        workspace: Option<&str>,
+        limit: usize,
+    ) -> DscrResult<Vec<String>> {
         self.with_conn(|conn| {
             if let Some(ws) = workspace {
                 let mut stmt = conn
