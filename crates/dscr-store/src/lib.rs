@@ -922,13 +922,25 @@ impl Store {
             .transpose()
             .map_err(|e| DscrError::Storage(e.to_string()))?;
         self.with_conn(|conn| {
+            let max_seq: i64 = conn
+                .query_row(
+                    "SELECT COALESCE(MAX(seq), 0) FROM chat_messages WHERE session_id = ?1",
+                    params![msg.session_id],
+                    |r| r.get(0),
+                )
+                .map_err(|e| DscrError::Storage(e.to_string()))?;
+            let seq = if msg.seq > max_seq {
+                msg.seq
+            } else {
+                max_seq + 1
+            };
             conn.execute(
                 "INSERT INTO chat_messages (id, session_id, seq, role, content_json, tool_calls_json, tool_call_id, linked_op_id, created_at_ms)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
                     msg.id,
                     msg.session_id,
-                    msg.seq,
+                    seq,
                     msg.role,
                     content_json,
                     tc_json,
@@ -1179,5 +1191,51 @@ mod tests {
             .unwrap();
         assert_eq!(chunk.data, b"world\n");
         assert_eq!(chunk.next_offset, 12);
+    }
+
+    #[test]
+    fn chat_messages_preserve_monotonic_sequence_on_collision() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let ts = now_ms();
+        let session = ChatSession {
+            id: "chat_test_1".into(),
+            workspace: "/ws/test".into(),
+            title: "Test".into(),
+            provider: "openai".into(),
+            model: "gpt-4o".into(),
+            created_at_ms: ts,
+            updated_at_ms: ts,
+        };
+        store.create_chat_session(&session).unwrap();
+
+        for (id, role, seq, text) in [
+            ("msg_1", "user", 1, "first"),
+            ("msg_2", "assistant", 1, "collision-should-increment"),
+            ("msg_3", "error", 0, "zero-should-append"),
+        ] {
+            store
+                .append_chat_message(&ChatMessageRecord {
+                    id: id.into(),
+                    session_id: session.id.clone(),
+                    seq,
+                    role: role.into(),
+                    content: json!({ "text": text }),
+                    tool_calls: None,
+                    tool_call_id: None,
+                    linked_op_id: None,
+                    created_at_ms: now_ms(),
+                })
+                .unwrap();
+        }
+
+        let msgs = store.list_chat_messages(&session.id).unwrap();
+        assert_eq!(msgs.len(), 3);
+        assert_eq!(msgs[0].seq, 1);
+        assert_eq!(msgs[1].seq, 2);
+        assert_eq!(msgs[2].seq, 3);
+        assert_eq!(msgs[0].role, "user");
+        assert_eq!(msgs[1].role, "assistant");
+        assert_eq!(msgs[2].role, "error");
     }
 }

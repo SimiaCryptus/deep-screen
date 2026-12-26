@@ -31,6 +31,8 @@ interface Props {
   workspace: string;
   selectedGraphId: string | null;
   onSelectGraph: (id: string | null) => void;
+  selectedOpId: string | null;
+  onSelectOp: (id: string | null) => void;
   onInspectExec: (execId: string) => void;
 }
 
@@ -109,12 +111,14 @@ export const GraphView: React.FC<Props> = ({
   workspace,
   selectedGraphId,
   onSelectGraph,
+  selectedOpId,
+  onSelectOp,
   onInspectExec,
 }) => {
   const [ops, setOps] = useState<Operation[]>([]);
   const [graph, setGraph] = useState<GraphSnapshot | null>(null);
   const [loading, setLoading] = useState(false);
-  const [selectedOpId, setSelectedOpId] = useState<string | null>(null);
+  const setSelectedOpId = onSelectOp;
   const [attachTarget, setAttachTarget] = useState<string | null>(null);
   const [cond, setCond] = useState('on_success');
   const [followCmd, setFollowCmd] = useState('');
@@ -198,12 +202,12 @@ export const GraphView: React.FC<Props> = ({
 
   // Keep selectedOpId valid when graph changes
   useEffect(() => {
-    if (!selectedOpId) return;
-    if (!graph?.operations.some((o) => o.id === selectedOpId)) {
+    if (!graph || !selectedOpId) return;
+    if (!graph.operations.some((o) => o.id === selectedOpId)) {
       setSelectedOpId(null);
       setAttachTarget(null);
     }
-  }, [graph, selectedOpId]);
+  }, [graph, selectedOpId, setSelectedOpId]);
 
   const execsByOp = useMemo(() => {
     const map = new Map<string, Execution[]>();

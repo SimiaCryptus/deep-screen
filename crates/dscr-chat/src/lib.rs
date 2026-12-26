@@ -235,8 +235,21 @@ where
 
     for _turn in 0..max_turns {
         if cancel.is_cancelled() {
+            let cancel_msg = "Cancelled by user".to_string();
+            let err_rec = ChatMessageRecord {
+                id: new_id("msg"),
+                session_id: session.id.clone(),
+                seq: next_seq,
+                role: "error".into(),
+                content: json!({ "text": cancel_msg }),
+                tool_calls: None,
+                tool_call_id: None,
+                linked_op_id: None,
+                created_at_ms: now_ms(),
+            };
+            let _ = engine.store.append_chat_message(&err_rec);
             on_event(ChatStreamEvent::Error {
-                message: "Cancelled by user".into(),
+                message: cancel_msg,
             });
             on_event(ChatStreamEvent::Done);
             return Ok(final_text);
@@ -247,9 +260,15 @@ where
             .await
             .with_context(|| format!("genai chat call failed for model '{}'", session.model))?;
 
+        let text = chat_res
+            .texts()
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+
         let tool_calls = chat_res.tool_calls();
         if tool_calls.is_empty() {
-            let text = chat_res.first_text().unwrap_or("").to_string();
             final_text = text.clone();
             if !text.is_empty() {
                 on_event(ChatStreamEvent::TextDelta { text: text.clone() });
@@ -268,6 +287,24 @@ where
             engine.store.append_chat_message(&asst_rec)?;
             on_event(ChatStreamEvent::Done);
             return Ok(final_text);
+        }
+
+        // Preserve any assistant commentary emitted alongside tool calls.
+        if !text.trim().is_empty() {
+            on_event(ChatStreamEvent::TextDelta { text: text.clone() });
+            let interim_rec = ChatMessageRecord {
+                id: new_id("msg"),
+                session_id: session.id.clone(),
+                seq: next_seq,
+                role: "assistant".into(),
+                content: json!({ "text": text }),
+                tool_calls: None,
+                tool_call_id: None,
+                linked_op_id: None,
+                created_at_ms: now_ms(),
+            };
+            next_seq += 1;
+            engine.store.append_chat_message(&interim_rec)?;
         }
 
         let owned_calls: Vec<_> = tool_calls.into_iter().cloned().collect();
@@ -388,7 +425,7 @@ where
                 created_at_ms: now_ms(),
             };
             next_seq += 1;
-            let _ = engine.store.append_chat_message(&tool_rec);
+            engine.store.append_chat_message(&tool_rec)?;
 
             let resp = ToolResponse::new(
                 call.call_id,
@@ -398,8 +435,28 @@ where
         }
     }
 
+    // If all tool turns were exhausted without a final text-only turn, persist a summary note
+    // so the conversation never silently drops the assistant's closing state.
+    let exhausted_msg =
+        "Reached the maximum number of tool turns for this request. Send a follow-up message to continue."
+            .to_string();
+    let asst_rec = ChatMessageRecord {
+        id: new_id("msg"),
+        session_id: session.id.clone(),
+        seq: next_seq,
+        role: "assistant".into(),
+        content: json!({ "text": exhausted_msg }),
+        tool_calls: None,
+        tool_call_id: None,
+        linked_op_id: None,
+        created_at_ms: now_ms(),
+    };
+    engine.store.append_chat_message(&asst_rec)?;
+    on_event(ChatStreamEvent::TextDelta {
+        text: exhausted_msg.clone(),
+    });
     on_event(ChatStreamEvent::Done);
-    Ok(final_text)
+    Ok(exhausted_msg)
 }
 
 #[cfg(test)]

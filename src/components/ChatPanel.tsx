@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Bot, Check, Plus, RefreshCw, Send, Square, Trash2, Wrench, X } from 'lucide-react';
 import {
   api,
@@ -9,12 +9,23 @@ import {
   type ChatSession,
   type ProviderStatus,
 } from '../api/client';
+import {
+  loadSavedModel,
+  loadSavedProvider,
+  pickInitialModel,
+  pickInitialProvider,
+  saveModel,
+  saveProvider,
+} from '../chatSettings';
 import { ChatMarkdown } from './ChatMarkdown';
 
 interface Props {
   workspace: string;
   providers: ProviderStatus[];
   pendingApprovals: ApprovalRequest[];
+  selectedSessionId: string | null;
+  onSelectSession: (id: string | null, replace?: boolean) => void;
+  onActiveSessionTitleChange?: (title: string | null) => void;
   onApprovalChanged: () => void;
 }
 
@@ -33,110 +44,264 @@ export const ChatPanel: React.FC<Props> = ({
   workspace,
   providers,
   pendingApprovals,
+  selectedSessionId,
+  onSelectSession,
+  onActiveSessionTitleChange,
   onApprovalChanged,
 }) => {
   const configured = providers.filter((p) => p.configured);
+  const configuredNames = configured.map((p) => p.provider);
   const [sessions, setSessions] = useState<ChatSession[]>([]);
-  const [activeId, setActiveId] = useState<string | null>(null);
   const [messages, setMessages] = useState<ChatMessageRecord[]>([]);
   const [liveItems, setLiveItems] = useState<LiveEventItem[]>([]);
-  const [selectedProvider, setSelectedProvider] = useState(configured[0]?.provider ?? '');
+  const [selectedProvider, setSelectedProvider] = useState<string>(() => {
+    const saved = loadSavedProvider();
+    return saved || configured[0]?.provider || '';
+  });
   const [availableModels, setAvailableModels] = useState<string[]>([]);
   const [loadingModels, setLoadingModels] = useState(false);
   const [modelsError, setModelsError] = useState<string | null>(null);
-  const [model, setModel] = useState('');
+  const [model, setModel] = useState<string>(() => loadSavedModel(loadSavedProvider()));
   const [input, setInput] = useState('');
   const [streaming, setStreaming] = useState(false);
 
+  const activeId = selectedSessionId;
+  const activeIdRef = useRef<string | null>(activeId);
+  activeIdRef.current = activeId;
+
+  const streamingSessionIdRef = useRef<string | null>(null);
+  const messagesLoadSeqRef = useRef(0);
+  const modelsLoadSeqRef = useRef(0);
+  const transcriptEndRef = useRef<HTMLDivElement>(null);
+
+  // Resolve initial/valid provider once configured providers load, respecting localStorage.
   useEffect(() => {
-    if (configured.length === 0) return;
-    if (!configured.some((p) => p.provider === selectedProvider)) {
-      setSelectedProvider(configured[0].provider);
+    if (configuredNames.length === 0) return;
+    const resolved = pickInitialProvider(configuredNames, selectedProvider);
+    if (resolved !== selectedProvider) {
+      setSelectedProvider(resolved);
+    }
+    if (resolved) {
+      saveProvider(resolved);
     }
   }, [providers, selectedProvider]);
 
-  const fetchModels = async (providerName: string, refresh = false) => {
+  const handleProviderChange = (nextProvider: string) => {
+    setSelectedProvider(nextProvider);
+    saveProvider(nextProvider);
+    const savedForNext = loadSavedModel(nextProvider);
+    setModel(savedForNext);
+  };
+
+  const handleModelChange = (nextModel: string) => {
+    setModel(nextModel);
+    if (nextModel) {
+      saveModel(selectedProvider, nextModel);
+    }
+  };
+
+  const fetchModels = useCallback(async (providerName: string, refresh = false) => {
     if (!providerName) return;
+    const seq = ++modelsLoadSeqRef.current;
     setLoadingModels(true);
     setModelsError(null);
     try {
       const res = await api.chatModels(providerName, refresh);
+      if (seq !== modelsLoadSeqRef.current) return;
       setAvailableModels(res.models);
-      setModel((prev) => (res.models.includes(prev) ? prev : res.models[0] ?? ''));
+      setModel((prev) => {
+        const chosen = pickInitialModel(providerName, res.models, prev);
+        if (chosen) {
+          saveModel(providerName, chosen);
+        }
+        return chosen;
+      });
     } catch (e) {
+      if (seq !== modelsLoadSeqRef.current) return;
       setAvailableModels([]);
       setModel('');
       setModelsError(e instanceof Error ? e.message : String(e));
     } finally {
-      setLoadingModels(false);
+      if (seq === modelsLoadSeqRef.current) {
+        setLoadingModels(false);
+      }
     }
-  };
+  }, []);
 
   useEffect(() => {
     if (selectedProvider) {
       void fetchModels(selectedProvider, false);
     }
-  }, [selectedProvider]);
+  }, [selectedProvider, fetchModels]);
 
   const pendingApprovalIds = new Set(pendingApprovals.map((a) => a.id));
 
-  const loadSessions = async () => {
-    const res = await api.listChatSessions(workspace);
-    setSessions(res.sessions);
-    if (!activeId && res.sessions[0]) {
-      setActiveId(res.sessions[0].id);
+  const loadSessions = useCallback(async () => {
+    if (!workspace) return;
+    try {
+      const res = await api.listChatSessions(workspace);
+      setSessions(res.sessions);
+      const currentActive = activeIdRef.current;
+      if (!currentActive && res.sessions[0]) {
+        onSelectSession(res.sessions[0].id, true);
+      }
+    } catch {
+      // ignore transient reload errors
     }
-  };
+  }, [workspace, onSelectSession]);
 
   useEffect(() => {
     void loadSessions();
-  }, [workspace]);
+  }, [loadSessions]);
 
+  // Keep breadcrumb session title in sync.
   useEffect(() => {
+    if (!onActiveSessionTitleChange) return;
+    const found = sessions.find((s) => s.id === activeId);
+    onActiveSessionTitleChange(found?.title ?? null);
+  }, [sessions, activeId, onActiveSessionTitleChange]);
+
+  // Load persisted messages when switching sessions, guarded against stale responses
+  // and against clobbering an in-flight turn on a newly created session.
+  useEffect(() => {
+    const seq = ++messagesLoadSeqRef.current;
     if (!activeId) {
       setMessages([]);
+      setLiveItems([]);
       return;
     }
-    void api.getChatSession(activeId).then((r) => setMessages(r.messages));
+    if (streamingSessionIdRef.current === activeId) {
+      return;
+    }
+    setLiveItems([]);
+    void api
+      .getChatSession(activeId)
+      .then((r) => {
+        if (seq !== messagesLoadSeqRef.current || activeIdRef.current !== activeId) {
+          return;
+        }
+        if (streamingSessionIdRef.current === activeId) {
+          return;
+        }
+        setMessages(r.messages);
+      })
+      .catch(() => {
+        // leave current messages intact on transient error
+      });
   }, [activeId]);
 
+  // Auto-scroll transcript as new messages or live stream chunks arrive.
+  useEffect(() => {
+    transcriptEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+  }, [messages.length, liveItems.length]);
+
   const handleNewSession = async () => {
+    if (!workspace || !selectedProvider || !model) return;
     const s = await api.createChatSession({
       workspace,
       title: `Chat (${model})`,
       provider: selectedProvider,
       model,
     });
-    setActiveId(s.id);
+    onSelectSession(s.id);
     setMessages([]);
     setLiveItems([]);
     await loadSessions();
   };
 
+  const processSseLine = (line: string) => {
+    if (!line.startsWith('data:')) return;
+    const raw = line.slice(5).trim();
+    if (!raw) return;
+    try {
+      const ev = JSON.parse(raw);
+      if (ev.type === 'status') {
+        setLiveItems((prev) => [...prev, { kind: 'status', text: ev.message }]);
+      } else if (ev.type === 'text_delta') {
+        setLiveItems((prev) => {
+          const last = prev[prev.length - 1];
+          if (last && last.kind === 'text') {
+            return [...prev.slice(0, -1), { ...last, text: (last.text ?? '') + ev.text }];
+          }
+          return [...prev, { kind: 'text', text: ev.text }];
+        });
+      } else if (ev.type === 'tool_call') {
+        setLiveItems((prev) => [
+          ...prev,
+          { kind: 'tool_call', name: ev.name, payload: ev.arguments },
+        ]);
+      } else if (ev.type === 'tool_result') {
+        setLiveItems((prev) => [
+          ...prev,
+          { kind: 'tool_result', name: ev.name, payload: ev.result },
+        ]);
+      } else if (ev.type === 'approval_required') {
+        setLiveItems((prev) => [
+          ...prev,
+          {
+            kind: 'approval',
+            approvalId: ev.approval_id,
+            name: ev.tool_name,
+            command: Array.isArray(ev.command) ? ev.command : [],
+            reason: typeof ev.reason === 'string' ? ev.reason : undefined,
+          },
+        ]);
+        onApprovalChanged();
+      } else if (ev.type === 'error') {
+        setLiveItems((prev) => [...prev, { kind: 'error', text: ev.message }]);
+      }
+    } catch {
+      // ignore non-json
+    }
+  };
+
   const handleSend = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!input.trim() || streaming) return;
-    let sid = activeId;
-    if (!sid) {
-      const s = await api.createChatSession({
-        workspace,
-        title: input.trim().slice(0, 40),
-        provider: selectedProvider,
-        model,
-      });
-      sid = s.id;
-      setActiveId(s.id);
-      await loadSessions();
-    }
-
     const userMsg = input.trim();
-    setInput('');
+    if (!userMsg || streaming || !workspace) return;
+
     setStreaming(true);
-    setLiveItems([]);
+    let sid = activeId;
+    let optimisticId = `optimistic_user_${Date.now()}`;
 
     try {
+      if (!sid) {
+        if (!selectedProvider || !model) {
+          setLiveItems([{ kind: 'error', text: 'Select a provider and model before sending.' }]);
+          setStreaming(false);
+          return;
+        }
+        const s = await api.createChatSession({
+          workspace,
+          title: userMsg.slice(0, 48),
+          provider: selectedProvider,
+          model,
+        });
+        sid = s.id;
+        streamingSessionIdRef.current = sid;
+        activeIdRef.current = sid;
+        onSelectSession(sid);
+        void loadSessions();
+      } else {
+        streamingSessionIdRef.current = sid;
+      }
+
+      // Optimistically render the user's message immediately so it is never lost visually.
+      const optimisticUserRecord: ChatMessageRecord = {
+        id: optimisticId,
+        session_id: sid,
+        seq: Number.MAX_SAFE_INTEGER,
+        role: 'user',
+        content: { text: userMsg },
+        created_at_ms: Date.now(),
+      };
+      setMessages((prev) => [...prev, optimisticUserRecord]);
+      setInput('');
+      setLiveItems([]);
+
       if (getConnectionMode() === 'demo') {
         await api.sendDemoChatTurn(sid, userMsg, (ev) => {
+          if (activeIdRef.current !== sid) return;
           if (ev.type === 'text_delta') {
             setLiveItems((prev) => [...prev, { kind: 'text', text: String(ev.text ?? '') }]);
           } else if (ev.type === 'tool_call') {
@@ -152,16 +317,36 @@ export const ChatPanel: React.FC<Props> = ({
           }
         });
         const updated = await api.getChatSession(sid);
-        setMessages(updated.messages);
-        setLiveItems([]);
+        if (activeIdRef.current === sid) {
+          setMessages(updated.messages);
+          setLiveItems([]);
+        }
+        void loadSessions();
         return;
       }
 
-      const res = await fetch(`${getApiBase()}/api/v1/chat/sessions/${encodeURIComponent(sid)}/messages`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text: userMsg, max_tool_turns: 12 }),
-      });
+      const res = await fetch(
+        `${getApiBase()}/api/v1/chat/sessions/${encodeURIComponent(sid)}/messages`,
+        {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ text: userMsg, max_tool_turns: 12 }),
+        }
+      );
+
+      if (!res.ok) {
+        let errText = `HTTP ${res.status}`;
+        try {
+          const bodyText = await res.text();
+          const parsed = JSON.parse(bodyText);
+          errText = parsed.error || bodyText || errText;
+        } catch {
+          // ignore
+        }
+        throw new Error(errText);
+      }
+
       const reader = res.body?.getReader();
       const dec = new TextDecoder();
       let buf = '';
@@ -169,58 +354,45 @@ export const ChatPanel: React.FC<Props> = ({
         const { done, value } = await reader.read();
         if (done) break;
         buf += dec.decode(value, { stream: true });
-        const lines = buf.split('\n');
+        const lines = buf.split(/\r?\n/);
         buf = lines.pop() ?? '';
-        for (const line of lines) {
-          if (!line.startsWith('data:')) continue;
-          const raw = line.slice(5).trim();
-          if (!raw) continue;
-          try {
-            const ev = JSON.parse(raw);
-            if (ev.type === 'status') {
-              setLiveItems((prev) => [...prev, { kind: 'status', text: ev.message }]);
-            } else if (ev.type === 'text_delta') {
-              setLiveItems((prev) => {
-                const last = prev[prev.length - 1];
-                if (last && last.kind === 'text') {
-                  return [...prev.slice(0, -1), { ...last, text: (last.text ?? '') + ev.text }];
-                }
-                return [...prev, { kind: 'text', text: ev.text }];
-              });
-            } else if (ev.type === 'tool_call') {
-              setLiveItems((prev) => [
-                ...prev,
-                { kind: 'tool_call', name: ev.name, payload: ev.arguments },
-              ]);
-            } else if (ev.type === 'tool_result') {
-              setLiveItems((prev) => [
-                ...prev,
-                { kind: 'tool_result', name: ev.name, payload: ev.result },
-              ]);
-            } else if (ev.type === 'approval_required') {
-              setLiveItems((prev) => [
-                ...prev,
-                {
-                  kind: 'approval',
-                  approvalId: ev.approval_id,
-                  name: ev.tool_name,
-                  command: Array.isArray(ev.command) ? ev.command : [],
-                  reason: typeof ev.reason === 'string' ? ev.reason : undefined,
-                },
-              ]);
-              onApprovalChanged();
-            } else if (ev.type === 'error') {
-              setLiveItems((prev) => [...prev, { kind: 'error', text: ev.message }]);
-            }
-          } catch {
-            // ignore non-json
+        if (activeIdRef.current === sid) {
+          for (const line of lines) {
+            processSseLine(line);
           }
         }
       }
+      // Flush any remaining decoder bytes / final SSE line without trailing newline.
+      buf += dec.decode();
+      if (buf.trim() && activeIdRef.current === sid) {
+        for (const line of buf.split(/\r?\n/)) {
+          processSseLine(line);
+        }
+      }
+
+      // Reload authoritative persisted transcript from SQLite.
       const updated = await api.getChatSession(sid);
-      setMessages(updated.messages);
-      setLiveItems([]);
+      if (activeIdRef.current === sid) {
+        setMessages(updated.messages);
+        setLiveItems([]);
+      }
+      void loadSessions();
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (sid && activeIdRef.current === sid) {
+        // Refresh whatever was persisted on the server, while keeping the error visible.
+        try {
+          const updated = await api.getChatSession(sid);
+          if (activeIdRef.current === sid && updated.messages.length > 0) {
+            setMessages(updated.messages);
+          }
+        } catch {
+          // keep optimistic message visible if server is unreachable
+        }
+        setLiveItems((prev) => [...prev, { kind: 'error', text: message }]);
+      }
     } finally {
+      streamingSessionIdRef.current = null;
       setStreaming(false);
     }
   };
@@ -248,13 +420,13 @@ export const ChatPanel: React.FC<Props> = ({
   }
 
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-      <aside className="lg:col-span-3 dscr-card p-3 space-y-3">
-        <div className="space-y-2">
+    <div className="flex-1 flex flex-col lg:flex-row gap-4 min-h-[520px] lg:h-[calc(100vh-10.25rem)] w-full">
+      <aside className="w-full lg:w-72 xl:w-80 shrink-0 dscr-card p-3 flex flex-col gap-3 max-h-64 lg:max-h-none lg:h-full min-h-0">
+        <div className="space-y-2 shrink-0">
           <select
             aria-label="Provider selector"
             value={selectedProvider}
-            onChange={(e) => setSelectedProvider(e.target.value)}
+            onChange={(e) => handleProviderChange(e.target.value)}
             className="w-full text-xs px-2 py-1.5 rounded bg-[var(--surface-alt)] border border-[var(--border)]"
           >
             {configured.map((p) => (
@@ -268,7 +440,7 @@ export const ChatPanel: React.FC<Props> = ({
               aria-label="Model selector"
               value={model}
               disabled={loadingModels || availableModels.length === 0}
-              onChange={(e) => setModel(e.target.value)}
+              onChange={(e) => handleModelChange(e.target.value)}
               className="flex-1 min-w-0 text-xs px-2 py-1.5 rounded bg-[var(--surface-alt)] border border-[var(--border)] font-mono disabled:opacity-60"
             >
               {loadingModels && <option value="">Loading live models...</option>}
@@ -296,18 +468,18 @@ export const ChatPanel: React.FC<Props> = ({
           )}
           <button
             onClick={() => void handleNewSession()}
-            disabled={!model || loadingModels}
+            disabled={!model || loadingModels || !workspace}
             className="w-full inline-flex items-center justify-center gap-1 text-xs px-3 py-1.5 rounded bg-[var(--accent)] text-slate-950 font-medium disabled:opacity-50 cursor-pointer"
           >
             <Plus className="w-3.5 h-3.5" /> New Chat Session
           </button>
         </div>
 
-        <div className="space-y-1 max-h-[420px] overflow-auto">
+        <div className="flex-1 min-h-0 overflow-auto space-y-1 pr-0.5">
           {sessions.map((s) => (
             <div
               key={s.id}
-              onClick={() => setActiveId(s.id)}
+              onClick={() => onSelectSession(s.id)}
               className={`flex items-center justify-between gap-2 p-2 rounded text-xs cursor-pointer ${
                 activeId === s.id
                   ? 'bg-[var(--surface-alt)] border border-[var(--accent)]'
@@ -316,16 +488,19 @@ export const ChatPanel: React.FC<Props> = ({
             >
               <div className="truncate">
                 <div className="font-medium truncate">{s.title}</div>
-                <div className="text-[10px] dscr-muted">{s.model}</div>
+                <div className="text-[10px] dscr-muted truncate">
+                  {s.provider} · {s.model}
+                </div>
               </div>
               <button
                 onClick={async (e) => {
                   e.stopPropagation();
                   await api.deleteChatSession(s.id);
-                  if (activeId === s.id) setActiveId(null);
+                  if (activeId === s.id) onSelectSession(null);
                   await loadSessions();
                 }}
-                className="p-1 hover:text-[var(--danger)] cursor-pointer"
+                aria-label={`Delete session ${s.title}`}
+                className="p-1 hover:text-[var(--danger)] cursor-pointer shrink-0"
               >
                 <Trash2 className="w-3.5 h-3.5" />
               </button>
@@ -334,8 +509,8 @@ export const ChatPanel: React.FC<Props> = ({
         </div>
       </aside>
 
-      <section className="lg:col-span-9 dscr-card p-4 flex flex-col h-[560px]">
-        <div className="flex-1 overflow-auto space-y-3 pr-1">
+      <section className="flex-1 min-w-0 min-h-[420px] dscr-card p-4 flex flex-col overflow-hidden">
+        <div className="flex-1 min-h-0 overflow-auto space-y-3 pr-1">
           {messages.map((m) => {
             const approvalObj =
               m.role === 'tool' &&
@@ -360,10 +535,12 @@ export const ChatPanel: React.FC<Props> = ({
                 key={m.id}
                 className={`p-3 rounded-lg text-xs ${
                   m.role === 'user'
-                    ? 'bg-sky-500/15 border border-sky-500/30 ml-8'
+                    ? 'bg-sky-500/15 border border-sky-500/30 ml-6'
+                    : m.role === 'error'
+                    ? 'bg-rose-500/15 border border-rose-500/40 text-rose-200'
                     : m.role === 'tool'
                     ? 'bg-[var(--surface-alt)] border border-[var(--border)] text-[11px]'
-                    : 'bg-[var(--surface-alt)] border border-[var(--border)] mr-8'
+                    : 'bg-[var(--surface-alt)] border border-[var(--border)] mr-4'
                 }`}
               >
                 <div className="text-[10px] uppercase font-semibold dscr-muted mb-1 flex items-center gap-1.5">
@@ -514,9 +691,10 @@ export const ChatPanel: React.FC<Props> = ({
               {item.kind === 'error' && <div className="text-[var(--danger)]">{item.text}</div>}
             </div>
           ))}
+          <div ref={transcriptEndRef} />
         </div>
 
-        <form onSubmit={handleSend} className="mt-3 flex gap-2 pt-3 border-t border-[var(--border)]">
+        <form onSubmit={handleSend} className="mt-3 flex gap-2 pt-3 border-t border-[var(--border)] shrink-0">
           <input
             value={input}
             onChange={(e) => setInput(e.target.value)}
@@ -534,7 +712,7 @@ export const ChatPanel: React.FC<Props> = ({
           ) : (
             <button
               type="submit"
-              disabled={!input.trim()}
+              disabled={!input.trim() || !workspace}
               className="inline-flex items-center gap-1 text-xs px-3 py-2 rounded bg-[var(--accent)] text-slate-950 font-medium disabled:opacity-50 cursor-pointer"
             >
               <Send className="w-3.5 h-3.5" /> Send

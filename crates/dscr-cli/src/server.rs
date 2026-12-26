@@ -26,7 +26,7 @@ use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use tokio_stream::wrappers::ReceiverStream;
+use tokio_stream::wrappers::{ReceiverStream, UnboundedReceiverStream};
 use tokio_util::sync::CancellationToken;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
@@ -1699,7 +1699,7 @@ async fn post_chat_message(
     if let Err(r) = require_human_principal(&headers, &state) {
         return r;
     }
-    let (tx, rx) = tokio::sync::mpsc::channel::<Result<SseEvent, Infallible>>(64);
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Result<SseEvent, Infallible>>();
     let cancel = CancellationToken::new();
     state
         .chat_cancels
@@ -1720,25 +1720,34 @@ async fn post_chat_message(
             cancel,
             move |ev| {
                 if let Ok(data) = serde_json::to_string(&ev) {
-                    let _ = tx_ev.try_send(Ok(SseEvent::default().event("chat").data(data)));
+                    let _ = tx_ev.send(Ok(SseEvent::default().event("chat").data(data)));
                 }
             },
         )
         .await;
         if let Err(e) = res {
-            let err_json = json!({ "type": "error", "message": e.to_string() }).to_string();
-            let _ = tx
-                .send(Ok(SseEvent::default().event("chat").data(err_json)))
-                .await;
+            let err_text = e.to_string();
+            let err_rec = dscr_core::ChatMessageRecord {
+                id: new_id("msg"),
+                session_id: sid.clone(),
+                seq: 0,
+                role: "error".into(),
+                content: json!({ "text": err_text }),
+                tool_calls: None,
+                tool_call_id: None,
+                linked_op_id: None,
+                created_at_ms: dscr_core::now_ms(),
+            };
+            let _ = engine.store.append_chat_message(&err_rec);
+            let err_json = json!({ "type": "error", "message": err_text }).to_string();
+            let _ = tx.send(Ok(SseEvent::default().event("chat").data(err_json)));
             let done_json = json!({ "type": "done" }).to_string();
-            let _ = tx
-                .send(Ok(SseEvent::default().event("chat").data(done_json)))
-                .await;
+            let _ = tx.send(Ok(SseEvent::default().event("chat").data(done_json)));
         }
         cancels.lock().unwrap().remove(&sid);
     });
 
-    Sse::new(ReceiverStream::new(rx))
+    Sse::new(UnboundedReceiverStream::new(rx))
         .keep_alive(KeepAlive::default())
         .into_response()
 }

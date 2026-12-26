@@ -8,8 +8,12 @@ import {
   type PolicyRule,
 } from '../api/client';
 
+import type { PolicyRuleFilter } from '../urlState';
+
 interface Props {
   workspace: string;
+  ruleFilter: PolicyRuleFilter;
+  onRuleFilterChange: (filter: PolicyRuleFilter) => void;
   onChanged: () => void;
 }
 
@@ -61,11 +65,16 @@ function draftToPayload(d: RuleDraft) {
   };
 }
 
-export const ApprovalQueue: React.FC<Props> = ({ workspace, onChanged }) => {
+export const ApprovalQueue: React.FC<Props> = ({
+  workspace,
+  ruleFilter,
+  onRuleFilterChange,
+  onChanged,
+}) => {
   const [items, setItems] = useState<{ approval: ApprovalRequest; operation?: Operation }[]>([]);
   const [tokens, setTokens] = useState<AuthTokenRecord[]>([]);
   const [rules, setRules] = useState<PolicyRule[]>([]);
-  const [ruleFilter, setRuleFilter] = useState<'all' | 'allow' | 'guard'>('all');
+  const setRuleFilter = onRuleFilterChange;
 
   // Coin agent key form
   const [agentPlatform, setAgentPlatform] = useState('claude-code');

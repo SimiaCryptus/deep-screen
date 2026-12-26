@@ -5,17 +5,25 @@ import { Hand, Square, Unlock } from 'lucide-react';
 import { api, getApiBase, getConnectionMode } from '../api/client';
 import { themes } from '../themes.js';
 
+import type { TerminalStreamTab } from '../urlState';
+
 interface Props {
   execId: string | null;
   themeId: string;
+  streamTab: TerminalStreamTab;
+  onStreamTabChange: (tab: TerminalStreamTab) => void;
 }
 
-export const TerminalView: React.FC<Props> = ({ execId, themeId }) => {
+export const TerminalView: React.FC<Props> = ({
+  execId,
+  themeId,
+  streamTab,
+  onStreamTabChange,
+}) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const [live, setLive] = useState(false);
   const [controlled, setControlled] = useState(false);
-  const [streamTab, setStreamTab] = useState<'live' | 'stdout' | 'stderr' | 'pty'>('live');
   const [staticLogs, setStaticLogs] = useState('');
 
   useEffect(() => {
@@ -161,7 +169,7 @@ export const TerminalView: React.FC<Props> = ({ execId, themeId }) => {
           {(['live', 'stdout', 'stderr', 'pty'] as const).map((tab) => (
             <button
               key={tab}
-              onClick={() => setStreamTab(tab)}
+              onClick={() => onStreamTabChange(tab)}
               className={`text-xs px-2.5 py-1 rounded border cursor-pointer ${
                 streamTab === tab
                   ? 'bg-[var(--accent)] text-slate-950 border-transparent font-medium'

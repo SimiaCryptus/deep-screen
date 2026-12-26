@@ -4,11 +4,13 @@ import { api, getApiBase, getConnectionMode, type EventRecord } from '../api/cli
 
 interface Props {
   workspace: string;
+  filter: string;
+  onFilterChange: (q: string) => void;
 }
 
-export const AuditTimeline: React.FC<Props> = ({ workspace }) => {
+export const AuditTimeline: React.FC<Props> = ({ workspace, filter, onFilterChange }) => {
   const [events, setEvents] = useState<EventRecord[]>([]);
-  const [filter, setFilter] = useState('');
+  const setFilter = onFilterChange;
 
   useEffect(() => {
     void api.pollEvents(0, workspace).then((r) => setEvents([...r.events].reverse()));
