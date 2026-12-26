@@ -2327,7 +2327,7 @@ mod tests {
             pending_otps: Arc::new(Mutex::new(pending_otps)),
             human_session_cookies: Arc::new(Mutex::new(HashSet::new())),
             allow_unauthenticated_human: false,
-            plugins: Arc::new(PluginRegistry::empty()),
+            plugins: Arc::new(PluginRegistry::default()),
             default_ui: None,
         };
         let app = build_router(state);

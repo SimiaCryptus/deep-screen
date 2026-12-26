@@ -1754,10 +1754,8 @@ impl Engine {
         self.paused_graphs.lock().unwrap().remove(graph_id);
         let mut cancelled = 0usize;
         for op in snap.operations {
-            if !op.state.is_settled() {
-                if self.cancel_operation(principal, &op.id).is_ok() {
-                    cancelled += 1;
-                }
+            if !op.state.is_settled() && self.cancel_operation(principal, &op.id).is_ok() {
+                cancelled += 1;
             }
         }
         Ok(cancelled)
