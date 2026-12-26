@@ -1,3 +1,4 @@
+mod plugins;
 mod server;
 
 use anyhow::{Context, Result};
@@ -14,6 +15,7 @@ use dscr_mcp::handle_jsonrpc;
 use dscr_policy::PolicyEngine;
 use dscr_store::Store;
 use serde_json::Value;
+use plugins::PluginRegistry;
 use server::{
     build_router, generate_human_session_token, generate_login_otp, AppState, HUMAN_TOKEN_HEADER,
 };
@@ -164,6 +166,12 @@ enum DaemonAction {
         host: String,
         #[arg(long, default_value_t = 7890)]
         port: u16,
+        /// Mount a UI plugin directory (repeatable: `<dir>` or `<id>=<dir>`)
+        #[arg(long = "plugin", value_name = "SPEC")]
+        plugins: Vec<String>,
+        /// Serve the named plugin id at `/` instead of the built-in Deep Screen UI (built-in UI remains at `/_dscr/`)
+        #[arg(long, value_name = "PLUGIN_ID")]
+        default_ui: Option<String>,
         /// Escape hatch for automated test harnesses: allow unauthenticated /api/v1/* requests as human
         #[arg(long, hide = true)]
         allow_unauthenticated_human: bool,
@@ -253,8 +261,19 @@ async fn main() -> Result<()> {
             DaemonAction::Start {
                 host,
                 port,
+                plugins,
+                default_ui,
                 allow_unauthenticated_human,
             } => {
+                let plugin_registry = PluginRegistry::load(&plugins)?;
+                if let Some(ref def_id) = default_ui {
+                    if plugin_registry.get(def_id).is_none() {
+                        anyhow::bail!(
+                            "--default-ui '{def_id}' does not match any mounted --plugin"
+                        );
+                    }
+                }
+                let plugin_infos = plugin_registry.list_info(default_ui.as_deref());
                 let engine = init_engine(cli.data_dir.clone(), cli.policy)?;
                 let human_session_token = generate_human_session_token();
                 let startup_otp = generate_login_otp();
@@ -273,10 +292,19 @@ async fn main() -> Result<()> {
                     pending_otps: Arc::new(Mutex::new(pending_otps)),
                     human_session_cookies: Arc::new(Mutex::new(HashSet::new())),
                     allow_unauthenticated_human,
+                    plugins: Arc::new(plugin_registry),
+                    default_ui: default_ui.clone(),
                 };
                 let app = build_router(state);
                 eprintln!("Deep Screen daemon listening on http://{addr}");
                 eprintln!("  Web UI (one-time login link): http://{addr}/?otp={startup_otp}");
+                for p in &plugin_infos {
+                    let suffix = if p.is_default { " (default /)" } else { "" };
+                    eprintln!("  Plugin [{}]: http://{addr}{}{suffix}", p.id, p.mount_url);
+                }
+                if default_ui.is_some() {
+                    eprintln!("  Built-in UI: http://{addr}/_dscr/");
+                }
                 eprintln!("  API:     http://{addr}/api/v1/health");
                 eprintln!("  MCP:     http://{addr}/mcp");
                 axum::serve(listener, app).await?;
@@ -317,6 +345,8 @@ async fn main() -> Result<()> {
                 timeout_ms,
                 max_retries: 0,
                 pty_size: None,
+                locks: vec![],
+                allocate_port_envs: vec![],
                 intent: Intent {
                     summary: intent,
                     ..Default::default()

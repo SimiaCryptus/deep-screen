@@ -1,25 +1,164 @@
 use dscr_core::{
-    new_id, now_ms, ApprovalRequest, ApprovalStatus, AttachContinuationRequest, DependencyEdge,
-    DependencySpec, DscrError, DscrResult, EdgeCondition, EnvironmentSnapshot, Execution,
-    ExecutionState, JoinMode, Operation, OperationSpec, OperationState, PolicyDecision,
-    PolicyEffect, PollEventsRequest, PollEventsResponse, Principal, SubmitOperationRequest,
+    new_id, now_ms, ApprovalRequest, ApprovalStatus, AttachContinuationRequest,
+    BulkSubmitGraphRequest, BulkSubmitGraphResponse, DependencyEdge, DependencySpec, DscrError,
+    DscrResult, EdgeCondition, EnvironmentSnapshot, Execution, ExecutionState, GraphSummary,
+    JoinMode, Operation, OperationSpec, OperationState, PolicyDecision, PolicyEffect,
+    PolicyRequest, PollEventsRequest, PollEventsResponse, PoolMetrics, PoolUsage, Principal,
+    RequestPreauthorizationRequest, SubmitOperationRequest,
 };
 use dscr_policy::{PolicyEngine, PolicyRule};
 use dscr_store::{map_edge, Store};
 use dscr_supervisor::{ExecutionOutcome, Supervisor};
 use rusqlite::{params, OptionalExtension};
 use serde_json::json;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+#[derive(Debug, Clone)]
+struct LockLease {
+    locks: Vec<String>,
+    allocated_port: Option<u16>,
+}
+
+struct LockManager {
+    limits: BTreeMap<String, usize>,
+    active_pools: HashMap<String, usize>,
+    active_mutexes: HashSet<String>,
+    allocated_ports: HashSet<u16>,
+    next_port: u16,
+    leases: HashMap<String, LockLease>,
+}
+
+impl LockManager {
+    fn new() -> Self {
+        let cpus = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        let mut limits = BTreeMap::new();
+        limits.insert("cpu".into(), cpus.saturating_sub(1).clamp(1, 6));
+        limits.insert("cargo".into(), 1);
+        limits.insert("pkg-install".into(), 3);
+        limits.insert("browser".into(), 2);
+        limits.insert("aws".into(), 4);
+        limits.insert("llm".into(), 2);
+        Self {
+            limits,
+            active_pools: HashMap::new(),
+            active_mutexes: HashSet::new(),
+            allocated_ports: HashSet::new(),
+            next_port: 18100,
+            leases: HashMap::new(),
+        }
+    }
+
+    fn can_acquire(&self, locks: &[String]) -> bool {
+        for lock in locks {
+            if let Some(name) = lock.strip_prefix("pool:") {
+                let limit = *self.limits.get(name).unwrap_or(&1);
+                let cur = *self.active_pools.get(name).unwrap_or(&0);
+                if cur >= limit {
+                    return false;
+                }
+            } else if lock.starts_with("mutex:") && self.active_mutexes.contains(lock) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn acquire(&mut self, op_id: &str, locks: &[String], need_port: bool) -> Option<u16> {
+        let mut port = None;
+        for lock in locks {
+            if let Some(name) = lock.strip_prefix("pool:") {
+                *self.active_pools.entry(name.to_string()).or_insert(0) += 1;
+                if name == "browser" && port.is_none() {
+                    port = Some(self.alloc_port());
+                }
+            } else if lock.starts_with("mutex:") {
+                self.active_mutexes.insert(lock.clone());
+            }
+        }
+        if need_port && port.is_none() {
+            port = Some(self.alloc_port());
+        }
+        self.leases.insert(
+            op_id.to_string(),
+            LockLease {
+                locks: locks.to_vec(),
+                allocated_port: port,
+            },
+        );
+        port
+    }
+
+    fn release(&mut self, op_id: &str) {
+        let Some(lease) = self.leases.remove(op_id) else {
+            return;
+        };
+        for lock in &lease.locks {
+            if let Some(name) = lock.strip_prefix("pool:") {
+                if let Some(cur) = self.active_pools.get_mut(name) {
+                    if *cur <= 1 {
+                        self.active_pools.remove(name);
+                    } else {
+                        *cur -= 1;
+                    }
+                }
+            } else if lock.starts_with("mutex:") {
+                self.active_mutexes.remove(lock);
+            }
+        }
+        if let Some(p) = lease.allocated_port {
+            self.allocated_ports.remove(&p);
+        }
+    }
+
+    fn alloc_port(&mut self) -> u16 {
+        for _ in 0..2000 {
+            let p = self.next_port;
+            self.next_port = if self.next_port >= 19999 {
+                18100
+            } else {
+                self.next_port + 1
+            };
+            if !self.allocated_ports.contains(&p) {
+                self.allocated_ports.insert(p);
+                return p;
+            }
+        }
+        18100
+    }
+
+    fn metrics(&self) -> PoolMetrics {
+        let mut pools = BTreeMap::new();
+        for (name, &limit) in &self.limits {
+            pools.insert(
+                name.clone(),
+                PoolUsage {
+                    active: *self.active_pools.get(name).unwrap_or(&0),
+                    limit,
+                },
+            );
+        }
+        PoolMetrics {
+            pools,
+            mutex_count: self.active_mutexes.len(),
+        }
+    }
+}
 
 pub struct Engine {
     pub store: Arc<Store>,
     pub policy: Arc<PolicyEngine>,
     pub supervisor: Arc<Supervisor>,
     /// Real (unredacted) env overrides kept only in memory for pending/running ops.
-    pending_real_envs: Mutex<std::collections::HashMap<String, BTreeMap<String, String>>>,
+    pending_real_envs: Mutex<HashMap<String, BTreeMap<String, String>>>,
+    /// Resource pool & mutex scheduler for operations declaring `spec.locks`.
+    locks: Mutex<LockManager>,
+    /// Graph IDs currently paused (prevents dispatching new Ready operations).
+    paused_graphs: Mutex<HashSet<String>>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -38,7 +177,9 @@ impl Engine {
             store,
             policy,
             supervisor,
-            pending_real_envs: Mutex::new(std::collections::HashMap::new()),
+            pending_real_envs: Mutex::new(HashMap::new()),
+            locks: Mutex::new(LockManager::new()),
+            paused_graphs: Mutex::new(HashSet::new()),
         })
     }
 
@@ -96,6 +237,13 @@ impl Engine {
             })
             .collect();
 
+        let pending_policy_requests = self
+            .store
+            .list_policy_requests(true)?
+            .into_iter()
+            .filter(|r| principal.can_access(&r.requested_by) && r.workspace == workspace)
+            .collect();
+
         let recent_failures = self
             .store
             .list_recent_execution_summaries(workspace, true, 50)?
@@ -119,6 +267,7 @@ impl Engine {
             pending_operations,
             pending_edges,
             pending_approvals,
+            pending_policy_requests,
             recent_failures,
             recent_completed,
             external_observed,
@@ -207,7 +356,220 @@ impl Engine {
                 .get_operation(op_id)
                 .is_ok_and(|op| principal.can_access(&op.created_by));
         }
-        ev.actor == principal.id
+        if ev.actor == principal.id {
+            return true;
+        }
+        ev.payload
+            .get("requested_by")
+            .and_then(|v| v.as_str())
+            .is_some_and(|owner| owner == principal.id)
+    }
+
+    pub fn request_preauthorization(
+        &self,
+        principal: &Principal,
+        req: RequestPreauthorizationRequest,
+    ) -> DscrResult<PolicyRequest> {
+        let prefixes: Vec<Vec<String>> = req
+            .command_prefix
+            .into_iter()
+            .map(|p| {
+                p.into_iter()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+            })
+            .filter(|p| !p.is_empty())
+            .collect();
+        let command_regex = req
+            .command_regex
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if prefixes.is_empty() && command_regex.is_none() {
+            return Err(DscrError::InvalidInput(
+                "at least one non-empty command_prefix or command_regex is required".into(),
+            ));
+        }
+        let workspace = req
+            .workspace
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                std::env::current_dir()
+                    .unwrap_or_else(|_| PathBuf::from("."))
+                    .to_string_lossy()
+                    .into_owned()
+            });
+        let id = new_id("preq");
+        let ts = now_ms();
+        let reason = if req.reason.trim().is_empty() {
+            format!("Preauthorization requested by {}", principal.id)
+        } else {
+            req.reason.trim().to_string()
+        };
+        let prefix_json = serde_json::to_string(&prefixes)
+            .map_err(|e| DscrError::Storage(format!("serialize command_prefix: {e}")))?;
+        let interactive_int: Option<i64> = req.interactive.map(|b| if b { 1 } else { 0 });
+
+        let created = PolicyRequest {
+            id: id.clone(),
+            requested_by: principal.id.clone(),
+            workspace: workspace.clone(),
+            command_prefix: prefixes.clone(),
+            command_regex: command_regex.clone(),
+            interactive: req.interactive,
+            reason: reason.clone(),
+            status: ApprovalStatus::Pending,
+            decided_by: None,
+            decided_at_ms: None,
+            note: None,
+            applied_rule_id: None,
+            created_at_ms: ts,
+        };
+
+        self.store.with_tx(|tx, emitted| {
+            tx.execute(
+                "INSERT INTO policy_requests (id, requested_by, workspace, command_prefix_json, command_regex, interactive, reason, status, created_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8)",
+                params![
+                    id,
+                    principal.id,
+                    workspace,
+                    prefix_json,
+                    command_regex,
+                    interactive_int,
+                    reason,
+                    ts
+                ],
+            )
+            .map_err(|e| DscrError::Storage(format!("insert policy_request: {e}")))?;
+
+            Store::append_event_tx(
+                tx,
+                emitted,
+                &workspace,
+                None,
+                None,
+                None,
+                &principal.id,
+                "policy.preauth_requested",
+                json!({
+                    "request_id": id,
+                    "requested_by": principal.id,
+                    "command_prefix": prefixes,
+                    "command_regex": command_regex,
+                    "reason": reason,
+                }),
+            )?;
+            Ok(())
+        })?;
+
+        Ok(created)
+    }
+
+    pub fn decide_policy_request(
+        &self,
+        principal: &Principal,
+        request_id: &str,
+        approve: bool,
+        note: Option<String>,
+    ) -> DscrResult<PolicyRequest> {
+        if !principal.is_human() && !principal.has_scope("approve") {
+            return Err(DscrError::Unauthorized(
+                "only human or approve-scoped principals may decide preauthorization requests"
+                    .into(),
+            ));
+        }
+
+        let updated = self.store.with_tx(|tx, emitted| {
+            let existing = Store::get_policy_request_conn(tx, request_id)?;
+            if existing.status != ApprovalStatus::Pending {
+                return Err(DscrError::Conflict(format!(
+                    "policy request {request_id} is already {}",
+                    existing.status.as_str()
+                )));
+            }
+            let ts = now_ms();
+            let new_status = if approve {
+                ApprovalStatus::Approved
+            } else {
+                ApprovalStatus::Rejected
+            };
+            let applied_rule_id = if approve {
+                Some(format!(
+                    "preauth-{}",
+                    &request_id[5..13.min(request_id.len())]
+                ))
+            } else {
+                None
+            };
+
+            tx.execute(
+                "UPDATE policy_requests SET status = ?1, decided_by = ?2, decided_at_ms = ?3, note = ?4, applied_rule_id = ?5 WHERE id = ?6",
+                params![
+                    new_status.as_str(),
+                    principal.id,
+                    ts,
+                    note,
+                    applied_rule_id,
+                    request_id
+                ],
+            )
+            .map_err(|e| DscrError::Storage(e.to_string()))?;
+
+            Store::append_event_tx(
+                tx,
+                emitted,
+                &existing.workspace,
+                None,
+                None,
+                None,
+                &principal.id,
+                if approve {
+                    "policy.preauth_approved"
+                } else {
+                    "policy.preauth_denied"
+                },
+                json!({
+                    "request_id": request_id,
+                    "requested_by": existing.requested_by,
+                    "applied_rule_id": applied_rule_id,
+                    "note": note,
+                }),
+            )?;
+
+            Ok(PolicyRequest {
+                status: new_status,
+                decided_by: Some(principal.id.clone()),
+                decided_at_ms: Some(ts),
+                note: note.clone(),
+                applied_rule_id,
+                ..existing
+            })
+        })?;
+
+        if approve {
+            if let Some(ref rule_id) = updated.applied_rule_id {
+                self.policy.add_rule(
+                    PolicyRule {
+                        id: rule_id.clone(),
+                        effect: PolicyEffect::Allow,
+                        principals: vec![updated.requested_by.clone()],
+                        workspaces: vec![updated.workspace.clone()],
+                        command_prefix: updated.command_prefix.clone(),
+                        command_regex: updated.command_regex.clone(),
+                        interactive: updated.interactive,
+                        reason: Some(format!(
+                            "Approved preauthorization request {} by {}: {}",
+                            updated.id, principal.id, updated.reason
+                        )),
+                    },
+                    true,
+                )?;
+            }
+        }
+
+        Ok(updated)
     }
 
     pub fn submit_operation(
@@ -242,9 +604,8 @@ impl Engine {
             )
         })?;
 
-        for op_id in ready_to_dispatch {
-            self.dispatch_ready_operation(&op_id)?;
-        }
+        let _ = ready_to_dispatch;
+        self.pump_ready_queue();
 
         Ok(SubmitResult {
             operation: root_op,
@@ -285,6 +646,8 @@ impl Engine {
             timeout_ms: req.timeout_ms,
             max_retries: req.max_retries,
             pty_size: req.pty_size,
+            locks: req.locks.clone(),
+            allocate_port_envs: req.allocate_port_envs.clone(),
         };
 
         let decision =
@@ -497,9 +860,8 @@ impl Engine {
             )
         })?;
 
-        for id in ready_to_dispatch {
-            self.dispatch_ready_operation(&id)?;
-        }
+        let _ = ready_to_dispatch;
+        self.pump_ready_queue();
 
         Ok(SubmitResult {
             operation: op,
@@ -928,9 +1290,9 @@ impl Engine {
             Ok(())
         })?;
 
-        for id in ready_to_dispatch {
-            let _ = self.dispatch_ready_operation(&id);
-        }
+        self.locks.lock().unwrap().release(&outcome.op_id);
+        let _ = ready_to_dispatch;
+        self.pump_ready_queue();
         Ok(())
     }
 
@@ -1047,9 +1409,8 @@ impl Engine {
             );
         }
 
-        for id in ready_to_dispatch {
-            let _ = self.dispatch_ready_operation(&id);
-        }
+        let _ = ready_to_dispatch;
+        self.pump_ready_queue();
         Ok(updated)
     }
 
@@ -1101,9 +1462,9 @@ impl Engine {
             Ok(())
         })?;
 
-        for id in ready_to_dispatch {
-            let _ = self.dispatch_ready_operation(&id);
-        }
+        self.locks.lock().unwrap().release(op_id);
+        let _ = ready_to_dispatch;
+        self.pump_ready_queue();
         self.store.get_operation(op_id)
     }
 
@@ -1151,6 +1512,352 @@ impl Engine {
             Ok(())
         })?;
         self.dispatch_ready_operation(op_id)
+    }
+
+    pub fn pool_metrics(&self) -> PoolMetrics {
+        self.locks.lock().unwrap().metrics()
+    }
+
+    pub fn is_graph_paused(&self, graph_id: &str) -> bool {
+        self.paused_graphs.lock().unwrap().contains(graph_id)
+    }
+
+    /// Dispatch all `Ready` operations whose graphs are not paused and whose resource locks are available.
+    pub fn pump_ready_queue(self: &Arc<Self>) {
+        let Ok(ready_ops) = self.store.list_ready_operations() else {
+            return;
+        };
+        let paused: HashSet<String> = self.paused_graphs.lock().unwrap().clone();
+        for op in ready_ops {
+            if paused.contains(&op.graph_id) {
+                continue;
+            }
+            let need_port = !op.spec.allocate_port_envs.is_empty();
+            let allocated_port = {
+                let mut lm = self.locks.lock().unwrap();
+                if !lm.can_acquire(&op.spec.locks) {
+                    continue;
+                }
+                lm.acquire(&op.id, &op.spec.locks, need_port)
+            };
+            if let Some(port) = allocated_port {
+                let mut envs = self.pending_real_envs.lock().unwrap();
+                let entry = envs.entry(op.id.clone()).or_default();
+                if op.spec.allocate_port_envs.is_empty() {
+                    entry.insert("COGNOTIK_DEMO_PORT".into(), port.to_string());
+                    entry.insert("PORT".into(), port.to_string());
+                } else {
+                    for var in &op.spec.allocate_port_envs {
+                        entry.insert(var.clone(), port.to_string());
+                    }
+                }
+            }
+            if self.dispatch_ready_operation(&op.id).is_err() {
+                self.locks.lock().unwrap().release(&op.id);
+            }
+        }
+    }
+
+    /// Atomically submit an entire DAG of operations and dependency edges in one SQLite transaction.
+    pub fn submit_graph_bulk(
+        self: &Arc<Self>,
+        principal: &Principal,
+        req: BulkSubmitGraphRequest,
+    ) -> DscrResult<BulkSubmitGraphResponse> {
+        if req.nodes.is_empty() {
+            return Err(DscrError::InvalidInput("nodes cannot be empty".into()));
+        }
+        let graph_id = req.graph_id.unwrap_or_else(|| new_id("graph"));
+        let default_ws = req.workspace.unwrap_or_else(|| {
+            std::env::current_dir()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| ".".into())
+        });
+
+        let mut op_id_map: BTreeMap<String, String> = BTreeMap::new();
+        let mut ready_to_dispatch = Vec::new();
+
+        self.store.with_tx(|tx, emitted| {
+            let ts = now_ms();
+            // 1. Insert all operations as Pending (or Denied if policy denies)
+            for node in &req.nodes {
+                if node.client_id.trim().is_empty() {
+                    return Err(DscrError::InvalidInput("node client_id cannot be empty".into()));
+                }
+                if op_id_map.contains_key(&node.client_id) {
+                    return Err(DscrError::InvalidInput(format!(
+                        "duplicate client_id '{}'",
+                        node.client_id
+                    )));
+                }
+                if node.operation.command.is_empty() {
+                    return Err(DscrError::InvalidInput(format!(
+                        "node '{}' command cannot be empty",
+                        node.client_id
+                    )));
+                }
+                let op_id = new_id("op");
+                let ws = node
+                    .operation
+                    .workspace
+                    .clone()
+                    .unwrap_or_else(|| default_ws.clone());
+                let cwd = node
+                    .operation
+                    .cwd
+                    .clone()
+                    .unwrap_or_else(|| PathBuf::from(&ws));
+                let redacted_env = self.policy.redact_env_map(&node.operation.env_overrides);
+                if !node.operation.env_overrides.is_empty() {
+                    self.pending_real_envs
+                        .lock()
+                        .unwrap()
+                        .insert(op_id.clone(), node.operation.env_overrides.clone());
+                }
+                let spec = OperationSpec {
+                    command: node.operation.command.clone(),
+                    cwd,
+                    env_overrides: redacted_env,
+                    interactive: node.operation.interactive,
+                    timeout_ms: node.operation.timeout_ms,
+                    max_retries: node.operation.max_retries,
+                    pty_size: node.operation.pty_size,
+                    locks: node.operation.locks.clone(),
+                    allocate_port_envs: node.operation.allocate_port_envs.clone(),
+                };
+                let decision =
+                    self.policy
+                        .evaluate_execute(principal, &ws, &spec.command, spec.interactive);
+                let initial_state = if decision.effect == PolicyEffect::Deny {
+                    OperationState::Denied
+                } else {
+                    OperationState::Pending
+                };
+                let intent_json =
+                    serde_json::to_string(&node.operation.intent).unwrap_or_else(|_| "{}".into());
+                let spec_json = serde_json::to_string(&spec).unwrap_or_else(|_| "{}".into());
+                tx.execute(
+                    "INSERT INTO operations (id, graph_id, workspace, created_by, intent_json, spec_json, join_mode, state, revision, created_at_ms, updated_at_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, ?9)",
+                    params![
+                        op_id,
+                        graph_id,
+                        ws,
+                        principal.id,
+                        intent_json,
+                        spec_json,
+                        node.operation.join_mode.as_str(),
+                        initial_state.as_str(),
+                        ts
+                    ],
+                )
+                .map_err(|e| DscrError::Storage(e.to_string()))?;
+                Store::append_event_tx(
+                    tx,
+                    emitted,
+                    &ws,
+                    Some(&graph_id),
+                    Some(&op_id),
+                    None,
+                    &principal.id,
+                    "operation.created",
+                    json!({
+                        "client_id": node.client_id,
+                        "command": spec.command,
+                        "intent": node.operation.intent,
+                    }),
+                )?;
+                op_id_map.insert(node.client_id.clone(), op_id);
+            }
+
+            // 2. Insert all edges with cycle detection
+            for edge in &req.edges {
+                let from_id = op_id_map.get(&edge.from_client_id).ok_or_else(|| {
+                    DscrError::InvalidInput(format!(
+                        "edge references unknown from_client_id '{}'",
+                        edge.from_client_id
+                    ))
+                })?;
+                let to_id = op_id_map.get(&edge.to_client_id).ok_or_else(|| {
+                    DscrError::InvalidInput(format!(
+                        "edge references unknown to_client_id '{}'",
+                        edge.to_client_id
+                    ))
+                })?;
+                if would_create_cycle_tx(tx, from_id, to_id)? {
+                    return Err(DscrError::CycleDetected(format!(
+                        "edge {} -> {} introduces a cycle",
+                        edge.from_client_id, edge.to_client_id
+                    )));
+                }
+                let edge_id = new_id("edge");
+                tx.execute(
+                    "INSERT OR IGNORE INTO dependency_edges (id, from_op_id, to_op_id, condition, created_at_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![edge_id, from_id, to_id, edge.condition.as_db_str(), ts],
+                )
+                .map_err(|e| DscrError::Storage(e.to_string()))?;
+            }
+
+            // 3. Evaluate eligibility of every node (root nodes with 0 deps become Ready/AwaitingApproval)
+            for node in &req.nodes {
+                let op_id = &op_id_map[&node.client_id];
+                let _ = self.evaluate_op_eligibility_tx(
+                    tx,
+                    emitted,
+                    op_id,
+                    principal,
+                    None,
+                    false,
+                    &mut ready_to_dispatch,
+                )?;
+            }
+            Ok(())
+        })?;
+
+        let _ = ready_to_dispatch;
+        self.pump_ready_queue();
+
+        Ok(BulkSubmitGraphResponse {
+            graph_id,
+            created_count: op_id_map.len(),
+            op_id_map,
+        })
+    }
+
+    pub fn pause_graph(&self, principal: &Principal, graph_id: &str) -> DscrResult<bool> {
+        let _ = self.get_graph_for_principal(principal, graph_id)?;
+        self.paused_graphs.lock().unwrap().insert(graph_id.to_string());
+        Ok(true)
+    }
+
+    pub fn resume_graph(self: &Arc<Self>, principal: &Principal, graph_id: &str) -> DscrResult<bool> {
+        let _ = self.get_graph_for_principal(principal, graph_id)?;
+        self.paused_graphs.lock().unwrap().remove(graph_id);
+        self.pump_ready_queue();
+        Ok(false)
+    }
+
+    pub fn cancel_graph(
+        self: &Arc<Self>,
+        principal: &Principal,
+        graph_id: &str,
+    ) -> DscrResult<usize> {
+        let snap = self.get_graph_for_principal(principal, graph_id)?;
+        self.paused_graphs.lock().unwrap().remove(graph_id);
+        let mut cancelled = 0usize;
+        for op in snap.operations {
+            if !op.state.is_settled() {
+                if self.cancel_operation(principal, &op.id).is_ok() {
+                    cancelled += 1;
+                }
+            }
+        }
+        Ok(cancelled)
+    }
+
+    pub fn retry_graph_failed(
+        self: &Arc<Self>,
+        principal: &Principal,
+        graph_id: &str,
+    ) -> DscrResult<Vec<String>> {
+        let snap = self.get_graph_for_principal(principal, graph_id)?;
+        let mut reset_ids = Vec::new();
+        let failed_or_cancelled: Vec<Operation> = snap
+            .operations
+            .into_iter()
+            .filter(|o| o.state == OperationState::Failed || o.state == OperationState::Cancelled)
+            .collect();
+        if failed_or_cancelled.is_empty() {
+            return Ok(reset_ids);
+        }
+        let mut ready_to_dispatch = Vec::new();
+        self.store.with_tx(|tx, emitted| {
+            let ts = now_ms();
+            for op in &failed_or_cancelled {
+                tx.execute(
+                    "UPDATE operations SET state = 'pending', revision = revision + 1, updated_at_ms = ?1 WHERE id = ?2",
+                    params![ts, op.id],
+                )
+                .map_err(|e| DscrError::Storage(e.to_string()))?;
+                reset_ids.push(op.id.clone());
+            }
+            for op in &failed_or_cancelled {
+                let _ = self.evaluate_op_eligibility_tx(
+                    tx,
+                    emitted,
+                    &op.id,
+                    principal,
+                    None,
+                    false,
+                    &mut ready_to_dispatch,
+                )?;
+            }
+            Ok(())
+        })?;
+        let _ = ready_to_dispatch;
+        self.pump_ready_queue();
+        Ok(reset_ids)
+    }
+
+    pub fn list_graphs_for_principal(
+        &self,
+        principal: &Principal,
+        workspace: Option<&str>,
+        tag: Option<&str>,
+        limit: usize,
+    ) -> DscrResult<Vec<GraphSummary>> {
+        let ids = self
+            .store
+            .list_graph_ids_recent(workspace, limit.saturating_mul(3).max(50))?;
+        let paused_set = self.paused_graphs.lock().unwrap().clone();
+        let mut out = Vec::new();
+        for gid in ids {
+            let Ok(snap) = self.get_graph_for_principal(principal, &gid) else {
+                continue;
+            };
+            if snap.operations.is_empty() {
+                continue;
+            }
+            let mut tags_set: HashSet<String> = HashSet::new();
+            let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+            let mut created_at_ms = i64::MAX;
+            let mut updated_at_ms = 0i64;
+            let ws = snap.operations[0].workspace.clone();
+            for op in &snap.operations {
+                *counts.entry(op.state.as_str().to_string()).or_insert(0) += 1;
+                if op.created_at_ms < created_at_ms {
+                    created_at_ms = op.created_at_ms;
+                }
+                if op.updated_at_ms > updated_at_ms {
+                    updated_at_ms = op.updated_at_ms;
+                }
+                for t in &op.intent.tags {
+                    tags_set.insert(t.clone());
+                }
+            }
+            if let Some(req_tag) = tag {
+                if !tags_set.contains(req_tag) {
+                    continue;
+                }
+            }
+            let mut tags: Vec<String> = tags_set.into_iter().collect();
+            tags.sort();
+            out.push(GraphSummary {
+                graph_id: gid.clone(),
+                workspace: ws,
+                created_at_ms,
+                updated_at_ms,
+                paused: paused_set.contains(&gid),
+                total: snap.operations.len(),
+                counts,
+                tags,
+            });
+            if out.len() >= limit {
+                break;
+            }
+        }
+        Ok(out)
     }
 
     pub fn signal_execution(
@@ -1362,6 +2069,8 @@ mod tests {
                     timeout_ms: Some(5000),
                     max_retries: 0,
                     pty_size: None,
+                    locks: vec![],
+                    allocate_port_envs: vec![],
                     intent: dscr_core::Intent {
                         summary: "Step 1".into(),
                         ..Default::default()
@@ -1404,6 +2113,8 @@ mod tests {
                         timeout_ms: Some(5000),
                         max_retries: 0,
                         pty_size: None,
+                        locks: vec![],
+                        allocate_port_envs: vec![],
                         intent: dscr_core::Intent {
                             summary: "Step 2".into(),
                             ..Default::default()

@@ -218,6 +218,9 @@ export const App: React.FC = () => {
     return () => es.close();
   }, [workspace, mode, health?.authenticated]);
 
+  const totalPendingApprovals =
+    (env?.pending_approvals.length ?? 0) + (env?.pending_policy_requests?.length ?? 0);
+
   const navItems: { id: Tab; label: string; icon: React.ReactNode; badge?: number }[] = [
     { id: 'environment', label: 'Environment', icon: <Layers className="w-4 h-4" /> },
     { id: 'graph', label: 'Execution Graph', icon: <GitBranch className="w-4 h-4" /> },
@@ -226,7 +229,7 @@ export const App: React.FC = () => {
       id: 'approvals',
       label: 'Approvals & Policy',
       icon: <ShieldAlert className="w-4 h-4" />,
-      badge: env?.pending_approvals.length,
+      badge: totalPendingApprovals,
     },
     { id: 'audit', label: 'Audit Journal', icon: <History className="w-4 h-4" /> },
     {
@@ -264,7 +267,7 @@ export const App: React.FC = () => {
           );
           void refreshAll(ws);
         }}
-        pendingApprovals={env?.pending_approvals.length ?? 0}
+        pendingApprovals={totalPendingApprovals}
         themeId={themeId}
         onSelectTheme={setThemeId}
         onOpenApprovals={() => updateUiState({ tab: 'approvals' }, 'push')}
@@ -465,10 +468,78 @@ export const App: React.FC = () => {
             )}
           </main>
 
-          {/* Live Global Approval Notification Toast */}
+          {/* Live Global Approval & Preauthorization Notification Toast */}
           {env &&
-            env.pending_approvals.filter((a) => !dismissedApprovalIds.includes(a.id)).length > 0 && (
+            (env.pending_approvals.filter((a) => !dismissedApprovalIds.includes(a.id)).length > 0 ||
+              (env.pending_policy_requests ?? []).filter(
+                (r) => !dismissedApprovalIds.includes(r.id)
+              ).length > 0) && (
               <div className="fixed bottom-4 right-4 z-50 max-w-md w-[calc(100vw-2rem)] space-y-2">
+                {(env.pending_policy_requests ?? [])
+                  .filter((r) => !dismissedApprovalIds.includes(r.id))
+                  .slice(0, 2)
+                  .map((preq) => (
+                    <div
+                      key={preq.id}
+                      role="alert"
+                      className="rounded-xl border border-sky-500/50 bg-[var(--surface)] shadow-2xl p-3.5 space-y-2 text-xs"
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="flex items-center gap-1.5 font-semibold text-sky-300">
+                          <KeyRound className="w-4 h-4 shrink-0" />
+                          <span>Preauthorization Policy Requested</span>
+                        </div>
+                        <button
+                          onClick={() => setDismissedApprovalIds((prev) => [...prev, preq.id])}
+                          aria-label="Dismiss notification"
+                          className="p-0.5 rounded hover:bg-[var(--surface-alt)] cursor-pointer"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                      <div className="font-mono text-[11px] px-2 py-1 rounded bg-[var(--surface-alt)] border border-[var(--border)] truncate">
+                        {preq.command_prefix.map((p) => p.join(' ')).join(' | ') ||
+                          (preq.command_regex ? `/${preq.command_regex}/` : '*')}
+                      </div>
+                      <div className="text-[11px] dscr-muted">
+                        Requested by <strong>{preq.requested_by}</strong> · {preq.reason}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                        <button
+                          onClick={async () => {
+                            await api.decidePolicyRequest(
+                              preq.id,
+                              true,
+                              'Approved via notification'
+                            );
+                            void refreshAll(workspace);
+                          }}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 cursor-pointer"
+                        >
+                          <Check className="w-3 h-3" /> Approve Policy
+                        </button>
+                        <button
+                          onClick={async () => {
+                            await api.decidePolicyRequest(
+                              preq.id,
+                              false,
+                              'Denied via notification'
+                            );
+                            void refreshAll(workspace);
+                          }}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-rose-500/20 text-rose-300 border border-rose-500/40 cursor-pointer"
+                        >
+                          <X className="w-3 h-3" /> Deny
+                        </button>
+                        <button
+                          onClick={() => updateUiState({ tab: 'approvals' }, 'push')}
+                          className="ml-auto text-[11px] text-[var(--accent)] hover:underline cursor-pointer"
+                        >
+                          Policy Queue →
+                        </button>
+                      </div>
+                    </div>
+                  ))}
                 {env.pending_approvals
                   .filter((a) => !dismissedApprovalIds.includes(a.id))
                   .slice(0, 3)

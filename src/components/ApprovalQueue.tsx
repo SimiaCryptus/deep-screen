@@ -5,6 +5,7 @@ import {
   type ApprovalRequest,
   type AuthTokenRecord,
   type Operation,
+  type PolicyRequest,
   type PolicyRule,
 } from '../api/client';
 
@@ -72,6 +73,7 @@ export const ApprovalQueue: React.FC<Props> = ({
   onChanged,
 }) => {
   const [items, setItems] = useState<{ approval: ApprovalRequest; operation?: Operation }[]>([]);
+  const [policyRequests, setPolicyRequests] = useState<PolicyRequest[]>([]);
   const [tokens, setTokens] = useState<AuthTokenRecord[]>([]);
   const [rules, setRules] = useState<PolicyRule[]>([]);
   const setRuleFilter = onRuleFilterChange;
@@ -112,12 +114,14 @@ export const ApprovalQueue: React.FC<Props> = ({
   }, [workspace]);
 
   const load = async () => {
-    const [aprRes, tokRes, ruleRes] = await Promise.all([
+    const [aprRes, preqRes, tokRes, ruleRes] = await Promise.all([
       api.listApprovals(false),
+      api.listPolicyRequests(false),
       api.listTokens(),
       api.listPolicyRules(),
     ]);
     setItems(aprRes.approvals);
+    setPolicyRequests(preqRes.requests);
     setTokens(tokRes.tokens);
     setRules(ruleRes.rules);
   };
@@ -128,6 +132,12 @@ export const ApprovalQueue: React.FC<Props> = ({
 
   const decide = async (id: string, approve: boolean, saveRule = false) => {
     await api.decideApproval(id, approve, undefined, saveRule);
+    await load();
+    onChanged();
+  };
+
+  const decidePolicyReq = async (id: string, approve: boolean) => {
+    await api.decidePolicyRequest(id, approve);
     await load();
     onChanged();
   };
@@ -287,6 +297,75 @@ export const ApprovalQueue: React.FC<Props> = ({
                     </button>
                     <button
                       onClick={() => void decide(approval.id, false, false)}
+                      className="inline-flex items-center gap-1 text-xs px-3 py-1 rounded bg-rose-500/20 text-rose-300 border border-rose-500/40 cursor-pointer"
+                    >
+                      <X className="w-3.5 h-3.5" /> Deny
+                    </button>
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+
+      {/* Agent Preauthorization Policy Requests */}
+      <section className="dscr-card p-4 space-y-3">
+        <div>
+          <h3 className="text-sm font-semibold flex items-center gap-2">
+            <KeyRound className="w-4 h-4 text-sky-400" />
+            Preauthorization Policy Requests ({policyRequests.length})
+          </h3>
+          <p className="text-xs dscr-muted mt-0.5">
+            Agents and scripts can request standing preauthorization policies via MCP (
+            <code>request_preauthorization</code>) or HTTP (<code>POST /api/v1/policy/requests</code>). Requested
+            policies are never active until approved here.
+          </p>
+        </div>
+        {policyRequests.length === 0 ? (
+          <p className="text-xs dscr-muted">No preauthorization policy requests yet.</p>
+        ) : (
+          <div className="space-y-2.5">
+            {policyRequests.map((preq) => (
+              <div
+                key={preq.id}
+                className="p-3.5 rounded-lg bg-[var(--surface-alt)] border border-[var(--border)] space-y-2"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="font-mono text-xs font-semibold">
+                      {preq.command_prefix.map((p) => p.join(' ')).join(' | ')}
+                      {preq.command_prefix.length > 0 && preq.command_regex ? ' · ' : ''}
+                      {preq.command_regex ? `/${preq.command_regex}/` : ''}
+                    </div>
+                    <div className="text-[11px] dscr-muted">
+                      Requested by <strong>{preq.requested_by}</strong> · workspace:{' '}
+                      <code>{preq.workspace}</code>
+                      {preq.interactive !== null && preq.interactive !== undefined
+                        ? ` · ${preq.interactive ? 'PTY only' : 'non-PTY only'}`
+                        : ''}
+                    </div>
+                  </div>
+                  <span className="text-[10px] uppercase font-semibold px-2 py-0.5 rounded-full border border-[var(--border)]">
+                    {preq.status}
+                  </span>
+                </div>
+                <div className="text-xs dscr-muted">Reason: {preq.reason}</div>
+                {preq.applied_rule_id && (
+                  <div className="text-[11px] text-emerald-300">
+                    Applied standing rule: <code>{preq.applied_rule_id}</code>
+                  </div>
+                )}
+                {preq.status === 'pending' && (
+                  <div className="flex flex-wrap gap-2 pt-1">
+                    <button
+                      onClick={() => void decidePolicyReq(preq.id, true)}
+                      className="inline-flex items-center gap-1 text-xs px-3 py-1 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 cursor-pointer"
+                    >
+                      <Check className="w-3.5 h-3.5" /> Approve &amp; Apply Policy
+                    </button>
+                    <button
+                      onClick={() => void decidePolicyReq(preq.id, false)}
                       className="inline-flex items-center gap-1 text-xs px-3 py-1 rounded bg-rose-500/20 text-rose-300 border border-rose-500/40 cursor-pointer"
                     >
                       <X className="w-3.5 h-3.5" /> Deny

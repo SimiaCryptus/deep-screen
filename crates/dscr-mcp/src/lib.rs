@@ -1,6 +1,6 @@
 use dscr_core::{
     AttachContinuationRequest, EdgeCondition, Intent, JoinMode, LogStream, PollEventsRequest,
-    Principal, SubmitOperationRequest,
+    Principal, RequestPreauthorizationRequest, SubmitOperationRequest,
 };
 use dscr_graph::Engine;
 use serde::{Deserialize, Serialize};
@@ -167,6 +167,35 @@ pub fn tool_specs() -> Vec<McpToolSpec> {
                 "required": ["op_id"]
             }),
         },
+        McpToolSpec {
+            name: "request_preauthorization".into(),
+            description: "Request a standing preauthorization (allow) policy scoped to this agent principal and workspace. The policy remains pending and is NOT applied until explicitly approved by the root human user.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "workspace": { "type": "string", "description": "Workspace directory path for this preauthorization" },
+                    "command_prefix": {
+                        "type": "array",
+                        "items": { "type": "array", "items": { "type": "string" } },
+                        "description": "One or more argv command prefixes to preauthorize (e.g. [[\"cargo\", \"test\"], [\"cargo\", \"clippy\"]])"
+                    },
+                    "command_regex": { "type": "string", "description": "Optional regex matching allowed commands" },
+                    "interactive": { "type": "boolean", "description": "Optional interactive PTY filter (omit for any)" },
+                    "reason": { "type": "string", "description": "Why this preauthorization is needed" }
+                },
+                "required": ["reason"]
+            }),
+        },
+        McpToolSpec {
+            name: "list_preauthorization_requests".into(),
+            description: "List preauthorization policy requests submitted by this agent and their approval status (pending, approved, rejected).".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "pending_only": { "type": "boolean", "default": false }
+                }
+            }),
+        },
     ]
 }
 
@@ -263,6 +292,8 @@ pub async fn invoke_tool(
                         timeout_ms,
                         max_retries: 0,
                         pty_size: None,
+                        locks: vec![],
+                        allocate_port_envs: vec![],
                         intent: Intent {
                             summary: format!("on_success continuation for {}", command.join(" ")),
                             ..Default::default()
@@ -292,6 +323,8 @@ pub async fn invoke_tool(
                         timeout_ms,
                         max_retries: 0,
                         pty_size: None,
+                        locks: vec![],
+                        allocate_port_envs: vec![],
                         intent: Intent {
                             summary: format!("on_failure continuation for {}", command.join(" ")),
                             ..Default::default()
@@ -314,6 +347,8 @@ pub async fn invoke_tool(
                 timeout_ms,
                 max_retries,
                 pty_size: None,
+                locks: vec![],
+                allocate_port_envs: vec![],
                 intent: Intent {
                     summary: intent_summary,
                     ..Default::default()
@@ -379,6 +414,8 @@ pub async fn invoke_tool(
                     timeout_ms: None,
                     max_retries: 0,
                     pty_size: None,
+                    locks: vec![],
+                    allocate_port_envs: vec![],
                     intent: Intent {
                         summary: args
                             .get("intent_summary")
@@ -588,6 +625,72 @@ pub async fn invoke_tool(
                     linked_op_id: Some(op_id.to_string()),
                     approval_id: None,
                 },
+                Err(e) => err_outcome(e.to_string()),
+            }
+        }
+        "request_preauthorization" => {
+            let command_prefix: Vec<Vec<String>> = args
+                .get("command_prefix")
+                .and_then(Value::as_array)
+                .map(|outer| {
+                    outer
+                        .iter()
+                        .filter_map(Value::as_array)
+                        .map(|inner| {
+                            inner
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_string)
+                                .collect::<Vec<_>>()
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let req = RequestPreauthorizationRequest {
+                workspace: args
+                    .get("workspace")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                command_prefix,
+                command_regex: args
+                    .get("command_regex")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                interactive: args.get("interactive").and_then(Value::as_bool),
+                reason: args
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+            };
+            match engine.request_preauthorization(principal, req) {
+                Ok(preq) => McpToolCallOutcome {
+                    content: serde_json::to_value(preq).unwrap_or(Value::Null),
+                    is_error: false,
+                    linked_op_id: None,
+                    approval_id: None,
+                },
+                Err(e) => err_outcome(e.to_string()),
+            }
+        }
+        "list_preauthorization_requests" => {
+            let pending_only = args
+                .get("pending_only")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            match engine.store.list_policy_requests(pending_only) {
+                Ok(list) => {
+                    let filtered: Vec<_> = list
+                        .into_iter()
+                        .filter(|r| principal.can_access(&r.requested_by))
+                        .collect();
+                    McpToolCallOutcome {
+                        content: json!({ "requests": filtered }),
+                        is_error: false,
+                        linked_op_id: None,
+                        approval_id: None,
+                    }
+                }
                 Err(e) => err_outcome(e.to_string()),
             }
         }

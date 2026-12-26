@@ -4,7 +4,7 @@ use dscr_core::{
     new_id, now_ms, ApprovalRequest, ApprovalStatus, AuditBundle, AuthTokenRecord,
     ChatMessageRecord, ChatSession, DependencyEdge, DscrError, DscrResult, EdgeCondition, Event,
     Execution, ExecutionState, ExecutionSummary, GraphSnapshot, Intent, JoinMode, LogStream,
-    Operation, OperationSpec, OperationState, Principal, PrincipalKind,
+    Operation, OperationSpec, OperationState, PolicyRequest, Principal, PrincipalKind,
 };
 use logs::LogStore;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -74,6 +74,22 @@ CREATE TABLE IF NOT EXISTS approvals (
     decided_at_ms   INTEGER,
     note            TEXT,
     created_at_ms   INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS policy_requests (
+    id                  TEXT PRIMARY KEY,
+    requested_by        TEXT NOT NULL,
+    workspace           TEXT NOT NULL,
+    command_prefix_json TEXT NOT NULL,
+    command_regex       TEXT,
+    interactive         INTEGER,
+    reason              TEXT NOT NULL,
+    status              TEXT NOT NULL,
+    decided_by          TEXT,
+    decided_at_ms       INTEGER,
+    note                TEXT,
+    applied_rule_id     TEXT,
+    created_at_ms       INTEGER NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS events (
@@ -509,6 +525,8 @@ impl Store {
                         timeout_ms: None,
                         max_retries: 0,
                         pty_size: None,
+                        locks: vec![],
+                        allocate_port_envs: vec![],
                     });
                     let intent: Intent = serde_json::from_str(&intent_json).unwrap_or_default();
                     let state_str: String = r.get(6)?;
@@ -606,6 +624,55 @@ impl Store {
         })
     }
 
+    pub fn list_ready_operations(&self) -> DscrResult<Vec<Operation>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, graph_id, workspace, created_by, intent_json, spec_json, join_mode, state, revision, created_at_ms, updated_at_ms
+                     FROM operations WHERE state = 'ready' ORDER BY created_at_ms ASC",
+                )
+                .map_err(|e| DscrError::Storage(e.to_string()))?;
+            let ops = stmt
+                .query_map([], map_operation)
+                .map_err(|e| DscrError::Storage(e.to_string()))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| DscrError::Storage(e.to_string()))?;
+            Ok(ops)
+        })
+    }
+
+    pub fn list_graph_ids_recent(&self, workspace: Option<&str>, limit: usize) -> DscrResult<Vec<String>> {
+        self.with_conn(|conn| {
+            if let Some(ws) = workspace {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT graph_id FROM operations WHERE workspace = ?1
+                         GROUP BY graph_id ORDER BY MAX(updated_at_ms) DESC LIMIT ?2",
+                    )
+                    .map_err(|e| DscrError::Storage(e.to_string()))?;
+                let rows = stmt
+                    .query_map(params![ws, limit as i64], |r| r.get(0))
+                    .map_err(|e| DscrError::Storage(e.to_string()))?
+                    .collect::<Result<Vec<String>, _>>()
+                    .map_err(|e| DscrError::Storage(e.to_string()))?;
+                Ok(rows)
+            } else {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT graph_id FROM operations
+                         GROUP BY graph_id ORDER BY MAX(updated_at_ms) DESC LIMIT ?1",
+                    )
+                    .map_err(|e| DscrError::Storage(e.to_string()))?;
+                let rows = stmt
+                    .query_map(params![limit as i64], |r| r.get(0))
+                    .map_err(|e| DscrError::Storage(e.to_string()))?
+                    .collect::<Result<Vec<String>, _>>()
+                    .map_err(|e| DscrError::Storage(e.to_string()))?;
+                Ok(rows)
+            }
+        })
+    }
+
     pub fn list_pending_ops_and_edges(
         &self,
         workspace: &str,
@@ -672,6 +739,43 @@ impl Store {
             .map_err(|e| DscrError::Storage(e.to_string()))?
             .ok_or_else(|| DscrError::NotFound(format!("approval {id}")))
         })
+    }
+
+    // --- Preauthorization Policy Requests ---
+
+    pub fn list_policy_requests(&self, pending_only: bool) -> DscrResult<Vec<PolicyRequest>> {
+        self.with_conn(|conn| {
+            let sql = if pending_only {
+                "SELECT id, requested_by, workspace, command_prefix_json, command_regex, interactive, reason, status, decided_by, decided_at_ms, note, applied_rule_id, created_at_ms
+                 FROM policy_requests WHERE status = 'pending' ORDER BY created_at_ms ASC"
+            } else {
+                "SELECT id, requested_by, workspace, command_prefix_json, command_regex, interactive, reason, status, decided_by, decided_at_ms, note, applied_rule_id, created_at_ms
+                 FROM policy_requests ORDER BY created_at_ms DESC LIMIT 200"
+            };
+            let mut stmt = conn.prepare(sql).map_err(|e| DscrError::Storage(e.to_string()))?;
+            let rows = stmt
+                .query_map([], map_policy_request)
+                .map_err(|e| DscrError::Storage(e.to_string()))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| DscrError::Storage(e.to_string()))?;
+            Ok(rows)
+        })
+    }
+
+    pub fn get_policy_request(&self, id: &str) -> DscrResult<PolicyRequest> {
+        self.with_conn(|conn| Self::get_policy_request_conn(conn, id))
+    }
+
+    pub fn get_policy_request_conn(conn: &Connection, id: &str) -> DscrResult<PolicyRequest> {
+        conn.query_row(
+            "SELECT id, requested_by, workspace, command_prefix_json, command_regex, interactive, reason, status, decided_by, decided_at_ms, note, applied_rule_id, created_at_ms
+             FROM policy_requests WHERE id = ?1",
+            params![id],
+            map_policy_request,
+        )
+        .optional()
+        .map_err(|e| DscrError::Storage(e.to_string()))?
+        .ok_or_else(|| DscrError::NotFound(format!("policy request {id}")))
     }
 
     // --- Auth Tokens ---
@@ -1063,6 +1167,8 @@ pub fn map_operation_offset(r: &rusqlite::Row<'_>, off: usize) -> rusqlite::Resu
             timeout_ms: None,
             max_retries: 0,
             pty_size: None,
+            locks: vec![],
+            allocate_port_envs: vec![],
         }),
         join_mode: JoinMode::parse(&join_str),
         state: OperationState::parse(&state_str),
@@ -1122,6 +1228,27 @@ pub fn map_approval(r: &rusqlite::Row<'_>) -> rusqlite::Result<ApprovalRequest> 
         decided_at_ms: r.get(8)?,
         note: r.get(9)?,
         created_at_ms: r.get(10)?,
+    })
+}
+
+pub fn map_policy_request(r: &rusqlite::Row<'_>) -> rusqlite::Result<PolicyRequest> {
+    let prefix_json: String = r.get(3)?;
+    let interactive_int: Option<i64> = r.get(5)?;
+    let status_str: String = r.get(7)?;
+    Ok(PolicyRequest {
+        id: r.get(0)?,
+        requested_by: r.get(1)?,
+        workspace: r.get(2)?,
+        command_prefix: serde_json::from_str(&prefix_json).unwrap_or_default(),
+        command_regex: r.get(4)?,
+        interactive: interactive_int.map(|v| v != 0),
+        reason: r.get(6)?,
+        status: ApprovalStatus::parse(&status_str),
+        decided_by: r.get(8)?,
+        decided_at_ms: r.get(9)?,
+        note: r.get(10)?,
+        applied_rule_id: r.get(11)?,
+        created_at_ms: r.get(12)?,
     })
 }
 

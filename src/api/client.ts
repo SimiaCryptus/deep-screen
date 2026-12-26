@@ -1,5 +1,16 @@
 import { demoApi, resetDemoState } from './demoEngine';
 
+export interface PluginInfo {
+  id: string;
+  name: string;
+  version: string;
+  description: string;
+  mount_url: string;
+  is_default: boolean;
+  nav?: { label?: string | null; order?: number };
+  config?: Record<string, unknown>;
+}
+
 export interface HealthResponse {
   ok: boolean;
   service: string;
@@ -12,6 +23,8 @@ export interface HealthResponse {
   authenticated?: boolean;
   is_human?: boolean;
   principal_id?: string | null;
+  plugins?: PluginInfo[];
+  default_ui?: string | null;
 }
 
 export interface AuthTokenRecord {
@@ -37,6 +50,22 @@ export interface PolicyRule {
   command_regex?: string | null;
   interactive?: boolean | null;
   reason?: string | null;
+}
+
+export interface PolicyRequest {
+  id: string;
+  requested_by: string;
+  workspace: string;
+  command_prefix: string[][];
+  command_regex?: string | null;
+  interactive?: boolean | null;
+  reason: string;
+  status: string;
+  decided_by?: string | null;
+  decided_at_ms?: number | null;
+  note?: string | null;
+  applied_rule_id?: string | null;
+  created_at_ms: number;
 }
 
 export interface ListeningPort {
@@ -148,6 +177,7 @@ export interface EnvironmentSnapshot {
   pending_operations: Operation[];
   pending_edges: DependencyEdge[];
   pending_approvals: ApprovalRequest[];
+  pending_policy_requests?: PolicyRequest[];
   recent_failures: ExecutionSummary[];
   recent_completed: ExecutionSummary[];
   external_observed: ExternalProcessView[];
@@ -404,6 +434,35 @@ export const api = {
       `/api/v1/policy/rules/${encodeURIComponent(id)}`,
       { method: 'DELETE' }
     );
+  },
+  listPolicyRequests: async (pendingOnly = false) => {
+    const mode = await ensureConnectionMode();
+    if (mode === 'demo') return demoApi.listPolicyRequests(pendingOnly);
+    return apiJson<{ requests: PolicyRequest[] }>(
+      `/api/v1/policy/requests?pending_only=${pendingOnly}`
+    );
+  },
+  requestPreauthorization: async (body: {
+    workspace?: string;
+    command_prefix?: string[][];
+    command_regex?: string | null;
+    interactive?: boolean | null;
+    reason: string;
+  }) => {
+    const mode = await ensureConnectionMode();
+    if (mode === 'demo') return demoApi.requestPreauthorization(body);
+    return apiJson<PolicyRequest>('/api/v1/policy/requests', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  },
+  decidePolicyRequest: async (id: string, approve: boolean, note?: string) => {
+    const mode = await ensureConnectionMode();
+    if (mode === 'demo') return demoApi.decidePolicyRequest(id, approve, note);
+    return apiJson<PolicyRequest>(`/api/v1/policy/requests/${encodeURIComponent(id)}/decide`, {
+      method: 'POST',
+      body: JSON.stringify({ approve, note }),
+    });
   },
   workspaces: async () => {
     const mode = await ensureConnectionMode();

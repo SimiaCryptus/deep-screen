@@ -9,6 +9,7 @@ import type {
   GraphSnapshot,
   HealthResponse,
   Operation,
+  PolicyRequest,
   PolicyRule,
   PresetCommand,
   ProviderStatus,
@@ -21,6 +22,7 @@ interface DemoState {
   executions: Execution[];
   approvals: ApprovalRequest[];
   policyRules: PolicyRule[];
+  policyRequests: PolicyRequest[];
   events: EventRecord[];
   logs: Record<string, { stdout: string; stderr: string; pty: string }>;
   controlledBy: Record<string, string | null>;
@@ -604,6 +606,27 @@ function createInitialState(): DemoState {
     },
   ];
 
+  const policyRequests: PolicyRequest[] = [
+    {
+      id: 'preq_01JDEMO01',
+      requested_by: 'agent:claude-code:sess_84a1',
+      workspace: WS_MAIN,
+      command_prefix: [
+        ['npm', 'test'],
+        ['npm', 'run', 'lint'],
+      ],
+      command_regex: null,
+      interactive: false,
+      reason: 'Run unit tests and linter iteratively without prompting on every edit',
+      status: 'pending',
+      decided_by: null,
+      decided_at_ms: null,
+      note: null,
+      applied_rule_id: null,
+      created_at_ms: now - 3 * min,
+    },
+  ];
+
   return {
     seq: events.length,
     operations,
@@ -611,6 +634,7 @@ function createInitialState(): DemoState {
     executions,
     approvals,
     policyRules,
+    policyRequests,
     events,
     logs,
     controlledBy: {},
@@ -747,6 +771,9 @@ export const demoApi = {
       pending_operations,
       pending_edges,
       pending_approvals,
+      pending_policy_requests: state.policyRequests.filter(
+        (r) => r.status === 'pending' && r.workspace === workspace
+      ),
       recent_failures: summaries.filter((s) => s.state === 'failed' || s.state === 'killed'),
       recent_completed: summaries,
       external_observed: includeExternal
@@ -1140,6 +1167,66 @@ export const demoApi = {
   deletePolicyRule: async (id: string): Promise<{ ok: boolean; deleted: string }> => {
     state.policyRules = state.policyRules.filter((r) => r.id !== id);
     return { ok: true, deleted: id };
+  },
+
+  listPolicyRequests: async (pendingOnly = false): Promise<{ requests: PolicyRequest[] }> => ({
+    requests: state.policyRequests
+      .filter((r) => !pendingOnly || r.status === 'pending')
+      .map((r) => ({ ...r })),
+  }),
+
+  requestPreauthorization: async (body: {
+    workspace?: string;
+    command_prefix?: string[][];
+    command_regex?: string | null;
+    interactive?: boolean | null;
+    reason: string;
+  }): Promise<PolicyRequest> => {
+    const req: PolicyRequest = {
+      id: nextId('preq'),
+      requested_by: 'agent:demo:auto_01',
+      workspace: body.workspace || WS_MAIN,
+      command_prefix: body.command_prefix ?? [],
+      command_regex: body.command_regex ?? null,
+      interactive: body.interactive ?? null,
+      reason: body.reason || 'Preauthorization requested',
+      status: 'pending',
+      decided_by: null,
+      decided_at_ms: null,
+      note: null,
+      applied_rule_id: null,
+      created_at_ms: Date.now(),
+    };
+    state.policyRequests.unshift(req);
+    return req;
+  },
+
+  decidePolicyRequest: async (
+    id: string,
+    approve: boolean,
+    note?: string
+  ): Promise<PolicyRequest> => {
+    const req = state.policyRequests.find((r) => r.id === id);
+    if (!req) throw new Error('policy request not found');
+    req.status = approve ? 'approved' : 'rejected';
+    req.decided_by = 'human:demo-visitor';
+    req.decided_at_ms = Date.now();
+    req.note = note ?? null;
+    if (approve) {
+      const ruleId = `preauth-${req.id.slice(5, 13)}`;
+      req.applied_rule_id = ruleId;
+      state.policyRules.push({
+        id: ruleId,
+        effect: 'allow',
+        principals: [req.requested_by],
+        workspaces: [req.workspace],
+        command_prefix: req.command_prefix,
+        command_regex: req.command_regex ?? null,
+        interactive: req.interactive ?? null,
+        reason: `Approved preauthorization request ${req.id}: ${req.reason}`,
+      });
+    }
+    return { ...req };
   },
 
   evaluatePolicy: async (body: { principal_id: string; command: string[] }) => {

@@ -1,3 +1,4 @@
+use crate::plugins::PluginRegistry;
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
@@ -13,8 +14,9 @@ use axum::{
 };
 use dscr_chat::{discover_providers, list_provider_models, run_chat_turn};
 use dscr_core::{
-    new_id, new_secret_token, AttachContinuationRequest, DscrError, LogStream, PolicyEffect,
-    PollEventsRequest, Principal, SubmitOperationRequest,
+    new_id, new_secret_token, AttachContinuationRequest, BulkSubmitGraphRequest, DscrError,
+    LogStream, PolicyEffect, PollEventsRequest, Principal, RequestPreauthorizationRequest,
+    SubmitOperationRequest,
 };
 use dscr_graph::Engine;
 use dscr_mcp::handle_jsonrpc;
@@ -45,6 +47,10 @@ pub struct AppState {
     pub human_session_cookies: Arc<Mutex<HashSet<String>>>,
     /// Explicit escape hatch for test harnesses; false by default.
     pub allow_unauthenticated_human: bool,
+    /// Mounted static UI plugins configured via `dscr daemon start --plugin`.
+    pub plugins: Arc<PluginRegistry>,
+    /// Optional plugin id served at `/` instead of the built-in Deep Screen UI.
+    pub default_ui: Option<String>,
 }
 
 pub fn generate_human_session_token() -> String {
@@ -81,10 +87,12 @@ pub fn build_router(state: AppState) -> Router {
             header::HeaderName::from_static(HUMAN_TOKEN_HEADER),
             header::HeaderName::from_static(AGENT_KEY_HEADER),
             header::HeaderName::from_static(MCP_SESSION_HEADER),
+            header::HeaderName::from_static(PLUGIN_HEADER),
         ]);
 
     Router::new()
         .route("/api/v1/health", get(health))
+        .route("/api/v1/plugins", get(list_plugins))
         .route("/api/v1/auth/login", post(auth_login))
         .route("/api/v1/auth/logout", post(auth_logout))
         .route("/api/v1/workspaces", get(list_workspaces))
@@ -103,7 +111,14 @@ pub fn build_router(state: AppState) -> Router {
             post(attach_continuation),
         )
         .route("/api/v1/operations/{id}/retry", post(retry_operation))
+        .route("/api/v1/graphs", get(list_graphs))
+        .route("/api/v1/graphs/submit", post(submit_graph_bulk))
         .route("/api/v1/graphs/{id}", get(get_graph))
+        .route("/api/v1/graphs/{id}/pause", post(pause_graph))
+        .route("/api/v1/graphs/{id}/resume", post(resume_graph))
+        .route("/api/v1/graphs/{id}/cancel", post(cancel_graph))
+        .route("/api/v1/graphs/{id}/retry-failed", post(retry_graph_failed))
+        .route("/api/v1/pools", get(get_pool_metrics))
         .route("/api/v1/executions/{id}/signal", post(signal_execution))
         .route("/api/v1/executions/{id}/input", post(send_input))
         .route("/api/v1/executions/{id}/control", post(control_execution))
@@ -121,6 +136,15 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/v1/policy/rules/{id}",
             put(update_policy_rule).delete(delete_policy_rule),
+        )
+        .route(
+            "/api/v1/policy/requests",
+            get(list_policy_requests).post(create_policy_request),
+        )
+        .route("/api/v1/policy/requests/{id}", get(get_policy_request))
+        .route(
+            "/api/v1/policy/requests/{id}/decide",
+            post(decide_policy_request),
         )
         .route("/api/v1/tokens", get(list_tokens).post(create_token))
         .route("/api/v1/tokens/{id}", delete(revoke_token))
@@ -143,8 +167,16 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/chat/sessions/{id}/cancel", post(cancel_chat_turn))
         // MCP Streamable HTTP endpoint
         .route("/mcp", post(mcp_http_post))
-        // Embedded Web UI fallback
-        .fallback(get(serve_embedded_ui))
+        // Always-reachable built-in Deep Screen UI under /_dscr/
+        .route("/_dscr", get(redirect_dscr_slash))
+        .route("/_dscr/", get(serve_embedded_ui_prefixed_root))
+        .route("/_dscr/{*path}", get(serve_embedded_ui_prefixed))
+        // Mounted UI plugins under /plugins/{id}/
+        .route("/plugins/{id}", get(redirect_plugin_slash))
+        .route("/plugins/{id}/", get(serve_plugin_ui_root))
+        .route("/plugins/{id}/{*path}", get(serve_plugin_ui))
+        // Root UI fallback (default plugin if configured, else embedded UI)
+        .fallback(get(serve_root_ui))
         .layer(cors)
         .with_state(state)
 }
@@ -154,6 +186,18 @@ pub const HUMAN_TOKEN_HEADER: &str = "x-dscr-human-token";
 pub const AGENT_KEY_HEADER: &str = "x-dscr-agent-key";
 pub const MCP_SESSION_HEADER: &str = "mcp-session-id";
 pub const PRINCIPAL_ID_HEADER: &str = "x-dscr-principal-id";
+pub const PLUGIN_HEADER: &str = "x-dscr-plugin";
+
+const PLUGIN_HTML_CSP: &str = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' ws://127.0.0.1:* ws://localhost:*; frame-ancestors 'self'";
+
+fn extract_plugin_tag(headers: &HeaderMap, state: &AppState) -> Option<String> {
+    let raw = headers.get(PLUGIN_HEADER)?.to_str().ok()?.trim();
+    if state.plugins.get(raw).is_some() {
+        Some(format!("plugin:{raw}"))
+    } else {
+        None
+    }
+}
 
 fn local_human_principal() -> Principal {
     let user = std::env::var("USER")
@@ -454,6 +498,11 @@ async fn health(headers: HeaderMap, State(state): State<AppState>) -> impl IntoR
     } else {
         String::new()
     };
+    let plugins_list = if authenticated {
+        state.plugins.list_info(state.default_ui.as_deref())
+    } else {
+        Vec::new()
+    };
     Json(json!({
         "ok": true,
         "service": "deep-screen",
@@ -466,7 +515,21 @@ async fn health(headers: HeaderMap, State(state): State<AppState>) -> impl IntoR
         "authenticated": authenticated,
         "is_human": is_human,
         "principal_id": principal_id,
+        "plugins": plugins_list,
+        "default_ui": if authenticated { state.default_ui.clone() } else { None },
     }))
+}
+
+async fn list_plugins(headers: HeaderMap, State(state): State<AppState>) -> Response {
+    if let Err(r) = resolve_api_principal(&headers, &state) {
+        return r;
+    }
+    let plugins = state.plugins.list_info(state.default_ui.as_deref());
+    Json(json!({
+        "plugins": plugins,
+        "default_ui": state.default_ui,
+    }))
+    .into_response()
 }
 
 #[derive(Deserialize)]
@@ -686,7 +749,7 @@ async fn list_operations(
 async fn submit_operation(
     headers: HeaderMap,
     State(state): State<AppState>,
-    Json(req): Json<SubmitOperationRequest>,
+    Json(mut req): Json<SubmitOperationRequest>,
 ) -> Response {
     if let Err(r) = check_loopback_host(&headers) {
         return r;
@@ -695,6 +758,11 @@ async fn submit_operation(
         Ok(p) => p,
         Err(r) => return r,
     };
+    if let Some(tag) = extract_plugin_tag(&headers, &state) {
+        if !req.intent.tags.contains(&tag) {
+            req.intent.tags.push(tag);
+        }
+    }
     match state.engine.submit_operation(&principal, req) {
         Ok(res) => (StatusCode::CREATED, Json(res)).into_response(),
         Err(e) => map_err(e),
@@ -774,6 +842,138 @@ async fn retry_operation(
         Ok(exec) => Json(exec).into_response(),
         Err(e) => map_err(e),
     }
+}
+
+#[derive(Deserialize)]
+struct ListGraphsQuery {
+    workspace: Option<String>,
+    tag: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn list_graphs(
+    headers: HeaderMap,
+    State(state): State<AppState>,
+    Query(q): Query<ListGraphsQuery>,
+) -> Response {
+    let principal = match resolve_api_principal(&headers, &state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let limit = q.limit.unwrap_or(30).clamp(1, 200);
+    match state.engine.list_graphs_for_principal(
+        &principal,
+        q.workspace.as_deref(),
+        q.tag.as_deref(),
+        limit,
+    ) {
+        Ok(graphs) => Json(json!({ "graphs": graphs })).into_response(),
+        Err(e) => map_err(e),
+    }
+}
+
+async fn submit_graph_bulk(
+    headers: HeaderMap,
+    State(state): State<AppState>,
+    Json(mut req): Json<BulkSubmitGraphRequest>,
+) -> Response {
+    if let Err(r) = check_loopback_host(&headers) {
+        return r;
+    }
+    let principal = match resolve_api_principal(&headers, &state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if let Some(tag) = extract_plugin_tag(&headers, &state) {
+        for node in &mut req.nodes {
+            if !node.operation.intent.tags.contains(&tag) {
+                node.operation.intent.tags.push(tag.clone());
+            }
+        }
+    }
+    match state.engine.submit_graph_bulk(&principal, req) {
+        Ok(res) => (StatusCode::CREATED, Json(res)).into_response(),
+        Err(e) => map_err(e),
+    }
+}
+
+async fn pause_graph(
+    headers: HeaderMap,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(r) = check_loopback_host(&headers) {
+        return r;
+    }
+    let principal = match resolve_api_principal(&headers, &state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    match state.engine.pause_graph(&principal, &id) {
+        Ok(paused) => Json(json!({ "graph_id": id, "paused": paused })).into_response(),
+        Err(e) => map_err(e),
+    }
+}
+
+async fn resume_graph(
+    headers: HeaderMap,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(r) = check_loopback_host(&headers) {
+        return r;
+    }
+    let principal = match resolve_api_principal(&headers, &state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    match state.engine.resume_graph(&principal, &id) {
+        Ok(paused) => Json(json!({ "graph_id": id, "paused": paused })).into_response(),
+        Err(e) => map_err(e),
+    }
+}
+
+async fn cancel_graph(
+    headers: HeaderMap,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(r) = check_loopback_host(&headers) {
+        return r;
+    }
+    let principal = match resolve_api_principal(&headers, &state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    match state.engine.cancel_graph(&principal, &id) {
+        Ok(cancelled) => Json(json!({ "graph_id": id, "cancelled": cancelled })).into_response(),
+        Err(e) => map_err(e),
+    }
+}
+
+async fn retry_graph_failed(
+    headers: HeaderMap,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(r) = check_loopback_host(&headers) {
+        return r;
+    }
+    let principal = match resolve_api_principal(&headers, &state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    match state.engine.retry_graph_failed(&principal, &id) {
+        Ok(retried) => Json(json!({ "graph_id": id, "retried": retried })).into_response(),
+        Err(e) => map_err(e),
+    }
+}
+
+async fn get_pool_metrics(headers: HeaderMap, State(state): State<AppState>) -> Response {
+    if let Err(r) = resolve_api_principal(&headers, &state) {
+        return r;
+    }
+    Json(state.engine.pool_metrics()).into_response()
 }
 
 async fn get_graph(
@@ -1394,6 +1594,103 @@ async fn delete_policy_rule(
     }
 }
 
+// --- Preauthorization Policy Requests (Agents/Scripts request; Root Human approves) ---
+
+async fn list_policy_requests(
+    headers: HeaderMap,
+    State(state): State<AppState>,
+    Query(q): Query<ApprovalsQuery>,
+) -> Response {
+    let principal = match resolve_api_principal(&headers, &state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    match state
+        .engine
+        .store
+        .list_policy_requests(q.pending_only.unwrap_or(false))
+    {
+        Ok(list) => {
+            let filtered: Vec<_> = list
+                .into_iter()
+                .filter(|r| principal.can_access(&r.requested_by))
+                .collect();
+            Json(json!({ "requests": filtered })).into_response()
+        }
+        Err(e) => map_err(e),
+    }
+}
+
+async fn get_policy_request(
+    headers: HeaderMap,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    let principal = match resolve_api_principal(&headers, &state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    match state.engine.store.get_policy_request(&id) {
+        Ok(req) => {
+            if !principal.can_access(&req.requested_by) {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({ "error": "cannot access another principal's policy request" })),
+                )
+                    .into_response();
+            }
+            Json(req).into_response()
+        }
+        Err(e) => map_err(e),
+    }
+}
+
+async fn create_policy_request(
+    headers: HeaderMap,
+    State(state): State<AppState>,
+    Json(body): Json<RequestPreauthorizationRequest>,
+) -> Response {
+    if let Err(r) = check_loopback_host(&headers) {
+        return r;
+    }
+    let principal = match resolve_api_principal(&headers, &state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    match state.engine.request_preauthorization(&principal, body) {
+        Ok(preq) => (StatusCode::CREATED, Json(preq)).into_response(),
+        Err(e) => map_err(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct DecidePolicyRequestBody {
+    approve: bool,
+    note: Option<String>,
+}
+
+async fn decide_policy_request(
+    headers: HeaderMap,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<DecidePolicyRequestBody>,
+) -> Response {
+    if let Err(r) = check_loopback_host(&headers) {
+        return r;
+    }
+    let principal = match require_human_principal(&headers, &state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    match state
+        .engine
+        .decide_policy_request(&principal, &id, body.approve, body.note)
+    {
+        Ok(updated) => Json(updated).into_response(),
+        Err(e) => map_err(e),
+    }
+}
+
 // --- Agent Key Coining & Management (Root / Human Only) ---
 
 async fn list_tokens(headers: HeaderMap, State(state): State<AppState>) -> Response {
@@ -1831,32 +2128,48 @@ fn extract_query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
     None
 }
 
-async fn serve_embedded_ui(
-    headers: HeaderMap,
-    State(state): State<AppState>,
-    uri: axum::http::Uri,
-) -> Response {
-    // One-time password auto-login: exchange ?otp=... for an HttpOnly; SameSite=Strict cookie key
-    // and redirect to `/` so the OTP is stripped from the browser URL and never reused.
-    if let Some(otp) = uri.query().and_then(|q| extract_query_param(q, "otp")) {
-        if let Err(r) = check_loopback_host(&headers) {
-            return r;
-        }
-        if consume_otp(&state, otp) {
-            let cookie = issue_human_session_cookie(&state);
-            let mut resp = (StatusCode::SEE_OTHER, [(header::LOCATION, "/")]).into_response();
-            if let Ok(val) = header::HeaderValue::from_str(&cookie) {
-                resp.headers_mut().append(header::SET_COOKIE, val);
-            }
-            return resp;
-        }
-        return (
-            StatusCode::SEE_OTHER,
-            [(header::LOCATION, "/?auth_error=invalid_otp")],
-        )
-            .into_response();
+fn strip_otp_redirect_target(uri: &axum::http::Uri) -> String {
+    let path = uri.path();
+    let remaining: Vec<&str> = uri
+        .query()
+        .unwrap_or("")
+        .split('&')
+        .filter(|pair| !pair.is_empty() && !pair.starts_with("otp="))
+        .collect();
+    if remaining.is_empty() {
+        path.to_string()
+    } else {
+        format!("{path}?{}", remaining.join("&"))
     }
+}
 
+fn maybe_exchange_otp(
+    headers: &HeaderMap,
+    state: &AppState,
+    uri: &axum::http::Uri,
+) -> Option<Response> {
+    let otp = uri.query().and_then(|q| extract_query_param(q, "otp"))?;
+    if let Err(r) = check_loopback_host(headers) {
+        return Some(r);
+    }
+    let target = strip_otp_redirect_target(uri);
+    if consume_otp(state, otp) {
+        let cookie = issue_human_session_cookie(state);
+        let mut resp = (StatusCode::SEE_OTHER, [(header::LOCATION, target)]).into_response();
+        if let Ok(val) = header::HeaderValue::from_str(&cookie) {
+            resp.headers_mut().append(header::SET_COOKIE, val);
+        }
+        return Some(resp);
+    }
+    let err_loc = if target.contains('?') {
+        format!("{target}&auth_error=invalid_otp")
+    } else {
+        format!("{target}?auth_error=invalid_otp")
+    };
+    Some((StatusCode::SEE_OTHER, [(header::LOCATION, err_loc)]).into_response())
+}
+
+fn render_embedded_ui_path(req_path: &str) -> Response {
     if !EMBEDDED_UI_AVAILABLE {
         return (
             StatusCode::OK,
@@ -1869,8 +2182,7 @@ async fn serve_embedded_ui(
         )
             .into_response();
     }
-    let req_path = uri.path();
-    let candidate = if req_path == "/" {
+    let candidate = if req_path.is_empty() || req_path == "/" {
         "/index.html"
     } else {
         req_path
@@ -1883,6 +2195,104 @@ async fn serve_embedded_ui(
         return (StatusCode::OK, [(header::CONTENT_TYPE, mime)], bytes).into_response();
     }
     StatusCode::NOT_FOUND.into_response()
+}
+
+fn render_plugin_asset(state: &AppState, plugin_id: &str, rel_path: &str) -> Response {
+    match state.plugins.resolve_asset(plugin_id, rel_path) {
+        Some((mime, bytes, is_html)) => {
+            let mut resp = (StatusCode::OK, [(header::CONTENT_TYPE, mime)], bytes).into_response();
+            if is_html {
+                resp.headers_mut().insert(
+                    header::CACHE_CONTROL,
+                    header::HeaderValue::from_static("no-store"),
+                );
+                resp.headers_mut().insert(
+                    header::CONTENT_SECURITY_POLICY,
+                    header::HeaderValue::from_static(PLUGIN_HTML_CSP),
+                );
+            }
+            resp
+        }
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn redirect_dscr_slash(uri: axum::http::Uri) -> Response {
+    let target = match uri.query() {
+        Some(q) if !q.is_empty() => format!("/_dscr/?{q}"),
+        _ => "/_dscr/".to_string(),
+    };
+    (StatusCode::TEMPORARY_REDIRECT, [(header::LOCATION, target)]).into_response()
+}
+
+async fn serve_embedded_ui_prefixed_root(
+    headers: HeaderMap,
+    State(state): State<AppState>,
+    uri: axum::http::Uri,
+) -> Response {
+    if let Some(resp) = maybe_exchange_otp(&headers, &state, &uri) {
+        return resp;
+    }
+    render_embedded_ui_path("/")
+}
+
+async fn serve_embedded_ui_prefixed(
+    headers: HeaderMap,
+    State(state): State<AppState>,
+    Path(path): Path<String>,
+    uri: axum::http::Uri,
+) -> Response {
+    if let Some(resp) = maybe_exchange_otp(&headers, &state, &uri) {
+        return resp;
+    }
+    let normalized = format!("/{}", path.trim_start_matches('/'));
+    render_embedded_ui_path(&normalized)
+}
+
+async fn redirect_plugin_slash(Path(id): Path<String>, uri: axum::http::Uri) -> Response {
+    let target = match uri.query() {
+        Some(q) if !q.is_empty() => format!("/plugins/{id}/?{q}"),
+        _ => format!("/plugins/{id}/"),
+    };
+    (StatusCode::TEMPORARY_REDIRECT, [(header::LOCATION, target)]).into_response()
+}
+
+async fn serve_plugin_ui_root(
+    headers: HeaderMap,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    uri: axum::http::Uri,
+) -> Response {
+    if let Some(resp) = maybe_exchange_otp(&headers, &state, &uri) {
+        return resp;
+    }
+    render_plugin_asset(&state, &id, "")
+}
+
+async fn serve_plugin_ui(
+    headers: HeaderMap,
+    State(state): State<AppState>,
+    Path((id, path)): Path<(String, String)>,
+    uri: axum::http::Uri,
+) -> Response {
+    if let Some(resp) = maybe_exchange_otp(&headers, &state, &uri) {
+        return resp;
+    }
+    render_plugin_asset(&state, &id, &path)
+}
+
+async fn serve_root_ui(
+    headers: HeaderMap,
+    State(state): State<AppState>,
+    uri: axum::http::Uri,
+) -> Response {
+    if let Some(resp) = maybe_exchange_otp(&headers, &state, &uri) {
+        return resp;
+    }
+    if let Some(ref def_id) = state.default_ui {
+        return render_plugin_asset(&state, def_id, uri.path().trim_start_matches('/'));
+    }
+    render_embedded_ui_path(uri.path())
 }
 
 #[cfg(test)]
@@ -1909,6 +2319,8 @@ mod tests {
             pending_otps: Arc::new(Mutex::new(pending_otps)),
             human_session_cookies: Arc::new(Mutex::new(HashSet::new())),
             allow_unauthenticated_human: false,
+            plugins: Arc::new(PluginRegistry::empty()),
+            default_ui: None,
         };
         let app = build_router(state);
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -2349,5 +2761,418 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(del_resp.status(), reqwest::StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn agent_preauthorization_requests_require_human_approval_before_applying() {
+        let (base, human_token, _startup_otp, _engine) = spawn_test_server().await;
+        let client = reqwest::Client::new();
+
+        // 1. Agent A initializes via MCP and gets an auto-assigned key
+        let init_a = client
+            .post(format!("{base}/mcp"))
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "clientInfo": { "name": "req-agent-a" } }
+            }))
+            .send()
+            .await
+            .unwrap();
+        let key_a = init_a
+            .headers()
+            .get(MCP_SESSION_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .unwrap()
+            .to_string();
+
+        // Agent B gets its own distinct key
+        let init_b = client
+            .post(format!("{base}/mcp"))
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "clientInfo": { "name": "req-agent-b" } }
+            }))
+            .send()
+            .await
+            .unwrap();
+        let key_b = init_b
+            .headers()
+            .get(MCP_SESSION_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .unwrap()
+            .to_string();
+
+        // 2. Agent A requests a preauthorization policy via MCP `request_preauthorization`
+        let req_mcp: Value = client
+            .post(format!("{base}/mcp"))
+            .header(header::AUTHORIZATION, format!("Bearer {key_a}"))
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "request_preauthorization",
+                    "arguments": {
+                        "workspace": "/tmp",
+                        "command_prefix": [["echo"]],
+                        "reason": "Need echo for build verification"
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(req_mcp["result"]["isError"], false);
+        let preq: Value =
+            serde_json::from_str(req_mcp["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(preq["status"], "pending");
+        assert!(preq["applied_rule_id"].is_null());
+        let preq_id = preq["id"].as_str().unwrap().to_string();
+
+        // 3. Before approval, `echo` STILL requires approval (policy is NOT active yet)
+        let sub_before: Value = client
+            .post(format!("{base}/mcp"))
+            .header(header::AUTHORIZATION, format!("Bearer {key_a}"))
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "submit_operation",
+                    "arguments": {
+                        "workspace": "/tmp",
+                        "command": ["echo", "before-approval"],
+                        "intent_summary": "Should still ask"
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let sub_before_parsed: Value =
+            serde_json::from_str(sub_before["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(sub_before_parsed["operation"]["state"], "awaiting_approval");
+
+        // 4. Agent A CANNOT self-approve its policy request (403)
+        let self_decide = client
+            .post(format!("{base}/api/v1/policy/requests/{preq_id}/decide"))
+            .header(header::AUTHORIZATION, format!("Bearer {key_a}"))
+            .json(&json!({ "approve": true }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(self_decide.status(), reqwest::StatusCode::FORBIDDEN);
+
+        // 5. Agent B CANNOT inspect Agent A's policy request (403)
+        let b_inspect = client
+            .get(format!("{base}/api/v1/policy/requests/{preq_id}"))
+            .header(header::AUTHORIZATION, format!("Bearer {key_b}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(b_inspect.status(), reqwest::StatusCode::FORBIDDEN);
+
+        // 6. Root human approves Agent A's preauthorization request -> rule is applied
+        let approve_resp = client
+            .post(format!("{base}/api/v1/policy/requests/{preq_id}/decide"))
+            .header(HUMAN_TOKEN_HEADER, &human_token)
+            .json(&json!({ "approve": true, "note": "Looks safe" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(approve_resp.status(), reqwest::StatusCode::OK);
+        let approved_json: Value = approve_resp.json().await.unwrap();
+        assert_eq!(approved_json["status"], "approved");
+        assert!(approved_json["applied_rule_id"].as_str().is_some());
+
+        // 7. After approval, Agent A's `echo` is immediately allowed without prompting!
+        let sub_after: Value = client
+            .post(format!("{base}/mcp"))
+            .header(header::AUTHORIZATION, format!("Bearer {key_a}"))
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "submit_operation",
+                    "arguments": {
+                        "workspace": "/tmp",
+                        "command": ["echo", "after-approval"],
+                        "intent_summary": "Should be preauthorized"
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let sub_after_parsed: Value =
+            serde_json::from_str(sub_after["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(sub_after_parsed["decision"]["effect"], "allow");
+        assert!(sub_after_parsed["approval"].is_null());
+
+        // 8. Agent B STILL does not get Agent A's preauthorization!
+        let sub_b: Value = client
+            .post(format!("{base}/mcp"))
+            .header(header::AUTHORIZATION, format!("Bearer {key_b}"))
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "submit_operation",
+                    "arguments": {
+                        "workspace": "/tmp",
+                        "command": ["echo", "agent-b-attempt"],
+                        "intent_summary": "Should still ask for B"
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let sub_b_parsed: Value =
+            serde_json::from_str(sub_b["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(sub_b_parsed["operation"]["state"], "awaiting_approval");
+
+        // 9. HTTP API POST /api/v1/policy/requests works for scripts too, and denial does NOT apply a rule
+        let http_req = client
+            .post(format!("{base}/api/v1/policy/requests"))
+            .header(header::AUTHORIZATION, format!("Bearer {key_b}"))
+            .json(&json!({
+                "workspace": "/tmp",
+                "command_prefix": [["printf"]],
+                "reason": "Script preauth test"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(http_req.status(), reqwest::StatusCode::CREATED);
+        let http_preq: Value = http_req.json().await.unwrap();
+        let preq_b_id = http_preq["id"].as_str().unwrap().to_string();
+
+        let deny_resp = client
+            .post(format!("{base}/api/v1/policy/requests/{preq_b_id}/decide"))
+            .header(HUMAN_TOKEN_HEADER, &human_token)
+            .json(&json!({ "approve": false, "note": "Not needed" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(deny_resp.status(), reqwest::StatusCode::OK);
+        let denied_json: Value = deny_resp.json().await.unwrap();
+        assert_eq!(denied_json["status"], "rejected");
+        assert!(denied_json["applied_rule_id"].is_null());
+    }
+
+    #[tokio::test]
+    async fn plugin_mount_otp_redirect_and_bulk_graph_execution() {
+        let tmp = std::env::temp_dir().join(format!("dscr-plugin-test-{}", ulid::Ulid::new()));
+        let plugin_dir = tmp.join("my-plugin");
+        let reports_dir = tmp.join("reports");
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+        std::fs::create_dir_all(&reports_dir).unwrap();
+        std::fs::write(
+            plugin_dir.join("dscr-plugin.json"),
+            r#"{
+                "schema_version": "dscr-plugin/1",
+                "id": "cbuild",
+                "name": "cbuild Control Plane",
+                "version": "1.0.0",
+                "entry": "index.html",
+                "static_mounts": [{ "url_prefix": "reports", "rel_dir": "../reports" }]
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            plugin_dir.join("index.html"),
+            "<!doctype html><h1>cbuild plugin</h1>",
+        )
+        .unwrap();
+        std::fs::write(reports_dir.join("site-map.html"), "<h1>site map</h1>").unwrap();
+        std::fs::write(tmp.join("secret.txt"), "top-secret").unwrap();
+
+        let reg = PluginRegistry::load(&[plugin_dir.to_string_lossy().into_owned()]).unwrap();
+        let store_dir = tmp.join("store");
+        let store = Arc::new(Store::open(&store_dir).unwrap());
+        let policy = Arc::new(PolicyEngine::load_or_default(None).unwrap());
+        let engine = Engine::new(store, policy);
+        let human_token = generate_human_session_token();
+        let startup_otp = generate_login_otp();
+        let mut pending_otps = HashSet::new();
+        pending_otps.insert(startup_otp.clone());
+        let state = AppState {
+            engine: engine.clone(),
+            started_at_ms: dscr_core::now_ms(),
+            chat_cancels: Arc::new(Mutex::new(HashMap::new())),
+            human_session_token: human_token.clone(),
+            pending_otps: Arc::new(Mutex::new(pending_otps)),
+            human_session_cookies: Arc::new(Mutex::new(HashSet::new())),
+            allow_unauthenticated_human: false,
+            plugins: Arc::new(reg),
+            default_ui: Some("cbuild".into()),
+        };
+        let app = build_router(state);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let base = format!("http://{addr}");
+
+        let no_redirect = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+
+        // 1. OTP exchange on /plugins/cbuild/ preserves the plugin path and sets root cookie
+        let otp_resp = no_redirect
+            .get(format!("{base}/plugins/cbuild/?otp={startup_otp}&view=mission"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(otp_resp.status(), reqwest::StatusCode::SEE_OTHER);
+        assert_eq!(
+            otp_resp.headers().get(header::LOCATION).unwrap().to_str().unwrap(),
+            "/plugins/cbuild/?view=mission"
+        );
+        let set_cookie = otp_resp
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        let cookie_pair = set_cookie.split(';').next().unwrap().to_string();
+
+        // 2. Plugin HTML includes CSP header and serves mounted static reports
+        let html_resp = no_redirect
+            .get(format!("{base}/plugins/cbuild/"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(html_resp.status(), reqwest::StatusCode::OK);
+        assert!(html_resp.headers().get(header::CONTENT_SECURITY_POLICY).is_some());
+        assert!(html_resp.text().await.unwrap().contains("cbuild plugin"));
+
+        let rep_resp = no_redirect
+            .get(format!("{base}/plugins/cbuild/reports/site-map.html"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rep_resp.status(), reqwest::StatusCode::OK);
+        assert!(rep_resp.text().await.unwrap().contains("site map"));
+
+        // 3. Path traversal is rejected
+        let trav = no_redirect
+            .get(format!("{base}/plugins/cbuild/..%2Fsecret.txt"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(trav.status(), reqwest::StatusCode::NOT_FOUND);
+
+        // 4. Built-in UI remains reachable at /_dscr/ even with default_ui=cbuild
+        let dscr_resp = no_redirect.get(format!("{base}/_dscr/")).send().await.unwrap();
+        assert_eq!(dscr_resp.status(), reqwest::StatusCode::OK);
+
+        // 5. Authenticated plugin UI can list plugins and submit a bulk DAG with locks
+        let plugins_resp: Value = no_redirect
+            .get(format!("{base}/api/v1/plugins"))
+            .header(header::COOKIE, &cookie_pair)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(plugins_resp["plugins"][0]["id"], "cbuild");
+
+        let bulk_resp = no_redirect
+            .post(format!("{base}/api/v1/graphs/submit"))
+            .header(header::COOKIE, &cookie_pair)
+            .header(PLUGIN_HEADER, "cbuild")
+            .json(&json!({
+                "graph_id": "cbuild_test_run_1",
+                "workspace": "/tmp",
+                "nodes": [
+                    {
+                        "client_id": "leaf:build",
+                        "operation": {
+                            "command": ["echo", "leaf-ok"],
+                            "cwd": "/tmp",
+                            "locks": ["pool:cpu", "mutex:repo:leaf"],
+                            "intent": { "summary": "leaf build", "tags": ["cbuild"] }
+                        }
+                    },
+                    {
+                        "client_id": "hub:build",
+                        "operation": {
+                            "command": ["echo", "hub-ok"],
+                            "cwd": "/tmp",
+                            "locks": ["pool:cpu", "mutex:repo:hub"],
+                            "intent": { "summary": "hub build", "tags": ["cbuild"] }
+                        }
+                    }
+                ],
+                "edges": [
+                    { "from_client_id": "leaf:build", "to_client_id": "hub:build", "condition": "on_success" }
+                ]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bulk_resp.status(), reqwest::StatusCode::CREATED);
+        let bulk_json: Value = bulk_resp.json().await.unwrap();
+        assert_eq!(bulk_json["created_count"], 2);
+
+        // Wait for both operations to succeed
+        for _ in 0..60 {
+            let g: Value = no_redirect
+                .get(format!("{base}/api/v1/graphs/cbuild_test_run_1"))
+                .header(header::COOKIE, &cookie_pair)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let ops = g["operations"].as_array().unwrap();
+            if ops.iter().all(|o| o["state"] == "succeeded") {
+                // Verify X-DSCR-Plugin attribution tag was recorded
+                let tags = ops[0]["intent"]["tags"].as_array().unwrap();
+                assert!(tags.iter().any(|t| t == "plugin:cbuild"));
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+
+        let graphs_list: Value = no_redirect
+            .get(format!("{base}/api/v1/graphs?tag=cbuild"))
+            .header(header::COOKIE, &cookie_pair)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(graphs_list["graphs"][0]["graph_id"], "cbuild_test_run_1");
+        assert_eq!(graphs_list["graphs"][0]["counts"]["succeeded"], 2);
     }
 }

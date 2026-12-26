@@ -173,6 +173,10 @@ pub struct OperationSpec {
     pub max_retries: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pty_size: Option<(u16, u16)>,
+    #[serde(default)]
+    pub locks: Vec<String>,
+    #[serde(default)]
+    pub allocate_port_envs: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -464,6 +468,43 @@ pub struct ApprovalRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PolicyRequest {
+    pub id: String,
+    pub requested_by: String,
+    pub workspace: String,
+    pub command_prefix: Vec<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_regex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interactive: Option<bool>,
+    pub reason: String,
+    pub status: ApprovalStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applied_rule_id: Option<String>,
+    pub created_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RequestPreauthorizationRequest {
+    #[serde(default)]
+    pub workspace: Option<String>,
+    #[serde(default)]
+    pub command_prefix: Vec<Vec<String>>,
+    #[serde(default)]
+    pub command_regex: Option<String>,
+    #[serde(default)]
+    pub interactive: Option<bool>,
+    #[serde(default)]
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Event {
     pub seq: i64,
     pub ts_ms: i64,
@@ -517,6 +558,8 @@ pub struct EnvironmentSnapshot {
     pub pending_operations: Vec<Operation>,
     pub pending_edges: Vec<DependencyEdge>,
     pub pending_approvals: Vec<ApprovalRequest>,
+    #[serde(default)]
+    pub pending_policy_requests: Vec<PolicyRequest>,
     pub recent_failures: Vec<ExecutionSummary>,
     pub recent_completed: Vec<ExecutionSummary>,
     pub external_observed: Vec<ExternalProcessView>,
@@ -547,6 +590,62 @@ pub struct GraphSnapshot {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BulkGraphNode {
+    pub client_id: String,
+    pub operation: SubmitOperationRequest,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BulkGraphEdge {
+    pub from_client_id: String,
+    pub to_client_id: String,
+    #[serde(default = "default_on_success")]
+    pub condition: EdgeCondition,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BulkSubmitGraphRequest {
+    #[serde(default)]
+    pub graph_id: Option<String>,
+    #[serde(default)]
+    pub workspace: Option<String>,
+    pub nodes: Vec<BulkGraphNode>,
+    #[serde(default)]
+    pub edges: Vec<BulkGraphEdge>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BulkSubmitGraphResponse {
+    pub graph_id: String,
+    pub op_id_map: BTreeMap<String, String>,
+    pub created_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GraphSummary {
+    pub graph_id: String,
+    pub workspace: String,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+    pub paused: bool,
+    pub total: usize,
+    pub counts: BTreeMap<String, usize>,
+    pub tags: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PoolUsage {
+    pub active: usize,
+    pub limit: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PoolMetrics {
+    pub pools: BTreeMap<String, PoolUsage>,
+    pub mutex_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SubmitOperationRequest {
     pub command: Vec<String>,
     #[serde(default)]
@@ -563,6 +662,10 @@ pub struct SubmitOperationRequest {
     pub max_retries: u32,
     #[serde(default)]
     pub pty_size: Option<(u16, u16)>,
+    #[serde(default)]
+    pub locks: Vec<String>,
+    #[serde(default)]
+    pub allocate_port_envs: Vec<String>,
     #[serde(default)]
     pub intent: Intent,
     #[serde(default)]

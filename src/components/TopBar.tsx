@@ -4,6 +4,7 @@ import {
   BookOpen,
   ExternalLink,
   HelpCircle,
+  Layers,
   LogOut,
   Palette,
   RotateCcw,
@@ -47,7 +48,9 @@ export const TopBar: React.FC<TopBarProps> = ({
   const cliDialogRef = useRef<HTMLDialogElement>(null);
   const docsMenuRef = useRef<HTMLDetailsElement>(null);
   const themeMenuRef = useRef<HTMLDetailsElement>(null);
+  const pluginMenuRef = useRef<HTMLDetailsElement>(null);
   const activeTheme = themes.find((t) => t.id === themeId) ?? themes[0];
+  const mountedPlugins = health?.plugins ?? [];
 
   useEffect(() => {
     const onDocClick = (e: MouseEvent) => {
@@ -57,11 +60,15 @@ export const TopBar: React.FC<TopBarProps> = ({
       if (themeMenuRef.current?.open && !themeMenuRef.current.contains(e.target as Node)) {
         themeMenuRef.current.open = false;
       }
+      if (pluginMenuRef.current?.open && !pluginMenuRef.current.contains(e.target as Node)) {
+        pluginMenuRef.current.open = false;
+      }
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         if (docsMenuRef.current?.open) docsMenuRef.current.open = false;
         if (themeMenuRef.current?.open) themeMenuRef.current.open = false;
+        if (pluginMenuRef.current?.open) pluginMenuRef.current.open = false;
       }
     };
     document.addEventListener('click', onDocClick);
@@ -112,6 +119,40 @@ export const TopBar: React.FC<TopBarProps> = ({
               </option>
             ))}
           </select>
+          {mountedPlugins.length > 0 && (
+            <details ref={pluginMenuRef} className="relative">
+              <summary
+                title="Switch between Deep Screen UI and mounted UI plugins"
+                className="list-none inline-flex items-center gap-1.5 text-xs px-2.5 py-1.5 rounded-md border border-[var(--border)] bg-[var(--surface-alt)] hover:border-[var(--accent)] cursor-pointer select-none"
+              >
+                <Layers className="w-3.5 h-3.5 text-[var(--accent)]" />
+                <span>UI Plugins ({mountedPlugins.length})</span>
+              </summary>
+              <div className="absolute left-0 mt-1.5 w-60 rounded-lg border border-[var(--border)] bg-[var(--surface)] shadow-xl py-1.5 z-50 text-xs">
+                <a
+                  href="/_dscr/"
+                  className="block px-3 py-1.5 hover:bg-[var(--surface-alt)] font-medium"
+                >
+                  Deep Screen Core
+                </a>
+                <div className="my-1 border-t border-[var(--border)]" />
+                {mountedPlugins.map((p) => (
+                  <a
+                    key={p.id}
+                    href={p.mount_url}
+                    className="block px-3 py-1.5 hover:bg-[var(--surface-alt)]"
+                  >
+                    <div className="font-medium text-[var(--accent)]">
+                      {p.nav?.label || p.name}
+                    </div>
+                    {p.description && (
+                      <div className="text-[11px] dscr-muted truncate">{p.description}</div>
+                    )}
+                  </a>
+                ))}
+              </div>
+            </details>
+          )}
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
