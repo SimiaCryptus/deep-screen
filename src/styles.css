@@ -1,0 +1,222 @@
+@import "tailwindcss";
+@import "@xterm/xterm/css/xterm.css";
+@import "./tokens.css";
+
+:root {
+  --bg: var(--color-canvas);
+  --surface: var(--color-surface-1);
+  --surface-alt: var(--color-surface-2);
+  --surface-hover: var(--color-surface-3);
+  --border: var(--color-border);
+  --text: var(--color-text);
+  --text-muted: var(--color-text-muted);
+  --brand: var(--color-brand);
+  --on-brand: var(--color-on-brand);
+  --accent: var(--color-link);
+  --accent-secondary: var(--color-accent);
+  --success: var(--color-success);
+  --warn: var(--color-warning);
+  --danger: var(--color-danger);
+}
+
+html, body, #root {
+  height: 100%;
+  margin: 0;
+  background-color: var(--bg);
+  color: var(--text);
+  font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+}
+
+.dscr-card {
+  background-color: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 0.75rem;
+}
+
+.dscr-surface-alt {
+  background-color: var(--surface-alt);
+  border: 1px solid var(--border);
+}
+
+.dscr-muted {
+  color: var(--text-muted);
+}
+
+dialog::backdrop {
+  background: color-mix(in oklch, var(--color-canvas) 78%, transparent);
+  backdrop-filter: blur(4px);
+}
+
+/* Lightweight Markdown rendering for chat messages */
+.dscr-md {
+  line-height: 1.55;
+  word-break: break-word;
+}
+
+.dscr-md > *:first-child {
+  margin-top: 0;
+}
+
+.dscr-md > *:last-child {
+  margin-bottom: 0;
+}
+
+.dscr-md p {
+  margin: 0.45rem 0;
+}
+
+.dscr-md h1,
+.dscr-md h2,
+.dscr-md h3,
+.dscr-md h4 {
+  font-weight: 600;
+  line-height: 1.3;
+  margin: 0.7rem 0 0.35rem;
+}
+
+.dscr-md h1 { font-size: 1rem; }
+.dscr-md h2 { font-size: 0.92rem; }
+.dscr-md h3 { font-size: 0.85rem; }
+.dscr-md h4 { font-size: 0.8rem; }
+
+.dscr-md ul,
+.dscr-md ol {
+  margin: 0.4rem 0;
+  padding-left: 1.35rem;
+}
+
+.dscr-md ul {
+  list-style-type: disc;
+}
+
+.dscr-md ol {
+  list-style-type: decimal;
+}
+
+.dscr-md li {
+  margin: 0.2rem 0;
+}
+
+.dscr-md blockquote {
+  margin: 0.45rem 0;
+  padding: 0.25rem 0.75rem;
+  border-left: 3px solid var(--accent);
+  color: var(--text-muted);
+  background: color-mix(in oklch, var(--surface) 60%, transparent);
+  border-radius: 0 0.375rem 0.375rem 0;
+}
+
+.dscr-md hr {
+  border: 0;
+  border-top: 1px solid var(--border);
+  margin: 0.65rem 0;
+}
+
+.dscr-md-code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.92em;
+  padding: 0.08rem 0.32rem;
+  border-radius: 0.25rem;
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+
+.dscr-md-pre-wrap {
+  margin: 0.5rem 0;
+  border-radius: 0.5rem;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  overflow: hidden;
+}
+
+.dscr-md-pre-lang {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.65rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  padding: 0.2rem 0.65rem;
+  color: var(--text-muted);
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.dscr-md-pre {
+  margin: 0;
+  padding: 0.6rem 0.75rem;
+  overflow-x: auto;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.72rem;
+  line-height: 1.45;
+}
+
+.dscr-md-link {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.dscr-md table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.72rem;
+}
+
+.dscr-md th,
+.dscr-md td {
+  border: 1px solid var(--border);
+  padding: 0.3rem 0.5rem;
+  text-align: left;
+}
+
+.dscr-md th {
+  background: var(--surface);
+  font-weight: 600;
+}
+
+/* Dynamic Execution Graph Canvas */
+.dscr-graph-canvas {
+  background-color: var(--bg);
+  background-image: radial-gradient(
+    color-mix(in oklch, var(--border) 55%, transparent) 1px,
+    transparent 1px
+  );
+  background-size: 20px 20px;
+}
+
+@keyframes dscr-edge-flow {
+  from {
+    stroke-dashoffset: 20;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+.dscr-edge-animated {
+  animation: dscr-edge-flow 1.2s linear infinite;
+}
+
+/* Terminal & Logs: fill available height and keep scrollbars clear of text */
+.dscr-xterm-host {
+  position: relative;
+  overflow: hidden;
+}
+
+.dscr-xterm-host .xterm {
+  height: 100%;
+  width: 100%;
+}
+
+.dscr-xterm-host .xterm-viewport {
+  overflow-y: auto !important;
+  scrollbar-gutter: stable;
+}
+
+.dscr-xterm-host .xterm-screen {
+  margin-right: 16px;
+}
+
+.dscr-log-pre {
+  scrollbar-gutter: stable;
+  margin: 0;
+}

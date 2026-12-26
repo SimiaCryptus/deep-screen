@@ -1,0 +1,2344 @@
+use axum::{
+    extract::{
+        ws::{Message, WebSocket, WebSocketUpgrade},
+        Path, Query, State,
+    },
+    http::{header, HeaderMap, StatusCode},
+    response::{
+        sse::{Event as SseEvent, KeepAlive, Sse},
+        IntoResponse, Response,
+    },
+    routing::{delete, get, post, put},
+    Json, Router,
+};
+use dscr_chat::{discover_providers, list_provider_models, run_chat_turn};
+use dscr_core::{
+    new_id, new_secret_token, AttachContinuationRequest, DscrError, LogStream, PolicyEffect,
+    PollEventsRequest, Principal, SubmitOperationRequest,
+};
+use dscr_graph::Engine;
+use dscr_mcp::handle_jsonrpc;
+use dscr_policy::PolicyRule;
+use futures::{SinkExt, StreamExt};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::convert::Infallible;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use tokio_stream::wrappers::ReceiverStream;
+use tokio_util::sync::CancellationToken;
+use tower_http::cors::{AllowOrigin, CorsLayer};
+
+include!(concat!(env!("OUT_DIR"), "/dscr_assets.rs"));
+
+#[derive(Clone)]
+pub struct AppState {
+    pub engine: Arc<Engine>,
+    pub started_at_ms: i64,
+    pub chat_cancels: Arc<Mutex<HashMap<String, CancellationToken>>>,
+    /// Ephemeral per-daemon secret proving a request came from the local interactive TTY CLI.
+    pub human_session_token: String,
+    /// Single-use one-time passwords (OTPs) that can be exchanged for a browser session cookie.
+    pub pending_otps: Arc<Mutex<HashSet<String>>>,
+    /// Active browser session cookie keys issued in exchange for a valid OTP or login.
+    pub human_session_cookies: Arc<Mutex<HashSet<String>>>,
+    /// Explicit escape hatch for test harnesses; false by default.
+    pub allow_unauthenticated_human: bool,
+}
+
+pub fn generate_human_session_token() -> String {
+    new_secret_token("dscr_human")
+}
+
+pub fn generate_login_otp() -> String {
+    new_secret_token("dscr_otp")
+}
+
+pub fn build_router(state: AppState) -> Router {
+    // Only allow loopback origins for CORS; never expose authenticated endpoints to arbitrary origins.
+    let cors = CorsLayer::new()
+        .allow_origin(AllowOrigin::predicate(|origin, _| {
+            origin.to_str().is_ok_and(|o| {
+                o.starts_with("http://127.0.0.1:")
+                    || o == "http://127.0.0.1"
+                    || o.starts_with("http://localhost:")
+                    || o == "http://localhost"
+                    || o.starts_with("http://[::1]:")
+                    || o == "http://[::1]"
+            })
+        }))
+        .allow_methods([
+            axum::http::Method::GET,
+            axum::http::Method::POST,
+            axum::http::Method::PUT,
+            axum::http::Method::DELETE,
+            axum::http::Method::OPTIONS,
+        ])
+        .allow_headers([
+            header::CONTENT_TYPE,
+            header::AUTHORIZATION,
+            header::HeaderName::from_static(HUMAN_TOKEN_HEADER),
+            header::HeaderName::from_static(AGENT_KEY_HEADER),
+            header::HeaderName::from_static(MCP_SESSION_HEADER),
+        ]);
+
+    Router::new()
+        .route("/api/v1/health", get(health))
+        .route("/api/v1/auth/login", post(auth_login))
+        .route("/api/v1/auth/logout", post(auth_logout))
+        .route("/api/v1/workspaces", get(list_workspaces))
+        .route("/api/v1/presets", get(discover_presets))
+        .route("/api/v1/environment", get(inspect_environment))
+        .route(
+            "/api/v1/operations",
+            get(list_operations).post(submit_operation),
+        )
+        .route(
+            "/api/v1/operations/{id}",
+            get(get_operation).delete(cancel_operation),
+        )
+        .route(
+            "/api/v1/operations/{id}/continuations",
+            post(attach_continuation),
+        )
+        .route("/api/v1/operations/{id}/retry", post(retry_operation))
+        .route("/api/v1/graphs/{id}", get(get_graph))
+        .route("/api/v1/executions/{id}/signal", post(signal_execution))
+        .route("/api/v1/executions/{id}/input", post(send_input))
+        .route("/api/v1/executions/{id}/control", post(control_execution))
+        .route("/api/v1/executions/{id}/logs", get(get_logs))
+        .route("/api/v1/executions/{id}/attach", get(ws_attach))
+        .route("/api/v1/events/poll", post(poll_events))
+        .route("/api/v1/events/stream", get(sse_events))
+        .route("/api/v1/approvals", get(list_approvals))
+        .route("/api/v1/approvals/{id}/decide", post(decide_approval))
+        .route("/api/v1/policy/evaluate", post(evaluate_policy))
+        .route(
+            "/api/v1/policy/rules",
+            get(list_policy_rules).post(add_policy_rule),
+        )
+        .route(
+            "/api/v1/policy/rules/{id}",
+            put(update_policy_rule).delete(delete_policy_rule),
+        )
+        .route("/api/v1/tokens", get(list_tokens).post(create_token))
+        .route("/api/v1/tokens/{id}", delete(revoke_token))
+        .route("/api/v1/export", get(export_bundle))
+        // Optional built-in `genai` chat endpoints (root/human only)
+        .route("/api/v1/chat/providers", get(chat_providers))
+        .route("/api/v1/chat/models", get(chat_models))
+        .route(
+            "/api/v1/chat/sessions",
+            get(list_chat_sessions).post(create_chat_session),
+        )
+        .route(
+            "/api/v1/chat/sessions/{id}",
+            get(get_chat_session).delete(delete_chat_session),
+        )
+        .route(
+            "/api/v1/chat/sessions/{id}/messages",
+            post(post_chat_message),
+        )
+        .route("/api/v1/chat/sessions/{id}/cancel", post(cancel_chat_turn))
+        // MCP Streamable HTTP endpoint
+        .route("/mcp", post(mcp_http_post))
+        // Embedded Web UI fallback
+        .fallback(get(serve_embedded_ui))
+        .layer(cors)
+        .with_state(state)
+}
+
+const HUMAN_SESSION_COOKIE: &str = "dscr_human_session";
+pub const HUMAN_TOKEN_HEADER: &str = "x-dscr-human-token";
+pub const AGENT_KEY_HEADER: &str = "x-dscr-agent-key";
+pub const MCP_SESSION_HEADER: &str = "mcp-session-id";
+pub const PRINCIPAL_ID_HEADER: &str = "x-dscr-principal-id";
+
+fn local_human_principal() -> Principal {
+    let user = std::env::var("USER")
+        .or_else(|_| std::env::var("USERNAME"))
+        .unwrap_or_else(|_| "local".into());
+    Principal::human(user)
+}
+
+fn extract_cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    let raw = headers.get(header::COOKIE)?.to_str().ok()?;
+    for part in raw.split(';') {
+        let trimmed = part.trim();
+        if let Some((k, v)) = trimmed.split_once('=') {
+            if k.trim() == name {
+                return Some(v.trim());
+            }
+        }
+    }
+    None
+}
+
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn has_valid_human_session(headers: &HeaderMap, state: &AppState) -> bool {
+    if let Some(tok) = headers
+        .get(HUMAN_TOKEN_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+    {
+        if constant_time_eq(tok, &state.human_session_token) {
+            return true;
+        }
+    }
+    if let Some(cookie_tok) = extract_cookie(headers, HUMAN_SESSION_COOKIE) {
+        // Reject cross-site requests carrying cookies even if SameSite were bypassed.
+        if let Some(sfs) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
+            if sfs != "same-origin" && sfs != "none" {
+                return false;
+            }
+        }
+        let cookies = state.human_session_cookies.lock().unwrap();
+        if cookies.iter().any(|c| constant_time_eq(cookie_tok, c)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn consume_otp(state: &AppState, candidate: &str) -> bool {
+    let candidate = candidate.trim();
+    if candidate.is_empty() {
+        return false;
+    }
+    let mut otps = state.pending_otps.lock().unwrap();
+    let matched = otps
+        .iter()
+        .find(|o| constant_time_eq(candidate, o))
+        .cloned();
+    if let Some(m) = matched {
+        otps.remove(&m);
+        true
+    } else {
+        false
+    }
+}
+
+fn issue_human_session_cookie(state: &AppState) -> String {
+    let cookie_key = new_secret_token("dscr_sess");
+    state
+        .human_session_cookies
+        .lock()
+        .unwrap()
+        .insert(cookie_key.clone());
+    format!("{HUMAN_SESSION_COOKIE}={cookie_key}; HttpOnly; SameSite=Strict; Path=/")
+}
+
+fn extract_agent_key(
+    headers: &HeaderMap,
+    accept_mcp_session: bool,
+) -> Result<Option<&str>, Response> {
+    if let Some(auth) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    {
+        let Some(tok) = auth.strip_prefix("Bearer ").map(str::trim) else {
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "unsupported Authorization scheme; expected Bearer token" })),
+            )
+                .into_response());
+        };
+        if tok.is_empty() {
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "empty Bearer token" })),
+            )
+                .into_response());
+        }
+        return Ok(Some(tok));
+    }
+    if let Some(tok) = headers
+        .get(AGENT_KEY_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Ok(Some(tok));
+    }
+    if accept_mcp_session {
+        if let Some(tok) = headers
+            .get(MCP_SESSION_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Ok(Some(tok));
+        }
+    }
+    Ok(None)
+}
+
+fn resolve_agent_token(
+    headers: &HeaderMap,
+    state: &AppState,
+    accept_mcp_session: bool,
+) -> Result<Option<Principal>, Response> {
+    let Some(tok) = extract_agent_key(headers, accept_mcp_session)? else {
+        return Ok(None);
+    };
+    match state.engine.store.lookup_token(tok) {
+        Ok(Some(p)) => Ok(Some(p)),
+        Ok(None) => Err((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "invalid or revoked agent key" })),
+        )
+            .into_response()),
+        Err(e) => Err(map_err(e)),
+    }
+}
+
+/// Resolve the caller principal for `/api/v1/*` endpoints.
+/// Strictly fail-closed: requires either a valid agent Bearer/key token or a valid
+/// local human session cookie/token. Unauthenticated requests return `401 Unauthorized`.
+fn resolve_api_principal(headers: &HeaderMap, state: &AppState) -> Result<Principal, Response> {
+    if let Some(p) = resolve_agent_token(headers, state, false)? {
+        return Ok(p);
+    }
+    if has_valid_human_session(headers, state) || state.allow_unauthenticated_human {
+        return Ok(local_human_principal());
+    }
+    Err((
+        StatusCode::UNAUTHORIZED,
+        Json(json!({
+            "error": "authentication required: open the one-time login link from `dscr daemon start` or present a valid agent key"
+        })),
+    )
+        .into_response())
+}
+
+/// Require an authenticated root/human principal.
+fn require_human_principal(headers: &HeaderMap, state: &AppState) -> Result<Principal, Response> {
+    let principal = resolve_api_principal(headers, state)?;
+    if !principal.is_human() {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "root human session required for this action" })),
+        )
+            .into_response());
+    }
+    Ok(principal)
+}
+
+fn sanitize_agent_hint(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(32)
+        .collect();
+    if cleaned.is_empty() {
+        "mcp".into()
+    } else {
+        cleaned.to_ascii_lowercase()
+    }
+}
+
+/// Resolve or auto-assign an agent principal for `POST /mcp`.
+/// Never resolves to a human principal. If no key is provided, mints and persists a unique
+/// auto-assigned agent key so command approvals and ownership isolation are enforced securely.
+fn resolve_or_assign_mcp_principal(
+    headers: &HeaderMap,
+    state: &AppState,
+    body: &Value,
+) -> Result<(Principal, Option<String>), Response> {
+    if let Some(p) = resolve_agent_token(headers, state, true)? {
+        if p.is_human() {
+            return Err((
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": "human principals are not permitted on /mcp" })),
+            )
+                .into_response());
+        }
+        return Ok((p, None));
+    }
+
+    // No key supplied: auto-assign a fresh cryptographically random agent key and unique principal.
+    let hint = body
+        .pointer("/params/clientInfo/name")
+        .and_then(Value::as_str)
+        .map(sanitize_agent_hint)
+        .unwrap_or_else(|| "mcp".into());
+    let principal = Principal::agent(hint.clone(), Some(new_id("auto")));
+    let raw_key = new_secret_token("dscr_tok");
+    let label = format!("Auto-assigned MCP agent ({hint})");
+    if let Err(e) =
+        state
+            .engine
+            .store
+            .store_token_with_meta(&raw_key, &principal, Some(label), "auto")
+    {
+        return Err(map_err(e));
+    }
+    Ok((principal, Some(raw_key)))
+}
+
+fn check_loopback_host(headers: &HeaderMap) -> Result<(), Response> {
+    if let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) {
+        let h = host.split(':').next().unwrap_or(host);
+        if h != "127.0.0.1" && h != "localhost" && h != "[::1]" && h != "::1" {
+            return Err((
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": format!("disallowed Host header: {host}") })),
+            )
+                .into_response());
+        }
+    }
+    Ok(())
+}
+
+fn map_err(e: DscrError) -> Response {
+    let status = match e {
+        DscrError::NotFound(_) => StatusCode::NOT_FOUND,
+        DscrError::Conflict(_) | DscrError::CycleDetected(_) => StatusCode::CONFLICT,
+        DscrError::Unauthorized(_) => StatusCode::UNAUTHORIZED,
+        DscrError::PolicyDenied(_) => StatusCode::FORBIDDEN,
+        DscrError::Locked(_) => StatusCode::LOCKED,
+        DscrError::InvalidInput(_) => StatusCode::BAD_REQUEST,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    (status, Json(json!({ "error": e.to_string() }))).into_response()
+}
+
+async fn health(headers: HeaderMap, State(state): State<AppState>) -> impl IntoResponse {
+    let caller = resolve_api_principal(&headers, &state).ok();
+    let authenticated = caller.is_some();
+    let is_human = caller.as_ref().is_some_and(Principal::is_human);
+    let principal_id = caller.as_ref().map(|p| p.id.clone());
+
+    let active_count = match caller {
+        Some(ref p) if p.is_human() => state
+            .engine
+            .store
+            .list_active_executions(None)
+            .map(|v| v.len())
+            .unwrap_or(0),
+        Some(ref p) => state
+            .engine
+            .store
+            .list_active_executions(None)
+            .map(|v| {
+                v.into_iter()
+                    .filter(|(_, op)| p.can_access(&op.created_by))
+                    .count()
+            })
+            .unwrap_or(0),
+        None => 0,
+    };
+    let chat_available = if is_human {
+        discover_providers().iter().any(|p| p.configured)
+    } else {
+        false
+    };
+    let default_workspace = if authenticated {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .to_string_lossy()
+            .into_owned()
+    } else {
+        String::new()
+    };
+    Json(json!({
+        "ok": true,
+        "service": "deep-screen",
+        "version": env!("CARGO_PKG_VERSION"),
+        "uptime_ms": dscr_core::now_ms() - state.started_at_ms,
+        "active_executions": active_count,
+        "embedded_ui": EMBEDDED_UI_AVAILABLE,
+        "chat_available": chat_available,
+        "default_workspace": default_workspace,
+        "authenticated": authenticated,
+        "is_human": is_human,
+        "principal_id": principal_id,
+    }))
+}
+
+#[derive(Deserialize)]
+struct AuthLoginBody {
+    otp: Option<String>,
+    token: Option<String>,
+}
+
+async fn auth_login(
+    headers: HeaderMap,
+    State(state): State<AppState>,
+    Json(body): Json<AuthLoginBody>,
+) -> Response {
+    if let Err(r) = check_loopback_host(&headers) {
+        return r;
+    }
+    let ok_otp = body.otp.as_deref().is_some_and(|o| consume_otp(&state, o));
+    let ok_tok = body
+        .token
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|t| !t.is_empty() && constant_time_eq(t, &state.human_session_token));
+
+    if !ok_otp && !ok_tok {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "invalid or already-used one-time password or human token" })),
+        )
+            .into_response();
+    }
+    let cookie = issue_human_session_cookie(&state);
+    let mut resp = Json(json!({
+        "ok": true,
+        "principal_id": local_human_principal().id,
+    }))
+    .into_response();
+    if let Ok(val) = header::HeaderValue::from_str(&cookie) {
+        resp.headers_mut().append(header::SET_COOKIE, val);
+    }
+    resp
+}
+
+async fn auth_logout(headers: HeaderMap, State(state): State<AppState>) -> Response {
+    if let Some(cookie_tok) = extract_cookie(&headers, HUMAN_SESSION_COOKIE) {
+        let mut cookies = state.human_session_cookies.lock().unwrap();
+        let matched = cookies
+            .iter()
+            .find(|c| constant_time_eq(cookie_tok, c))
+            .cloned();
+        if let Some(m) = matched {
+            cookies.remove(&m);
+        }
+    }
+    let mut resp = Json(json!({ "ok": true })).into_response();
+    if let Ok(val) = header::HeaderValue::from_str(&format!(
+        "{HUMAN_SESSION_COOKIE}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"
+    )) {
+        resp.headers_mut().append(header::SET_COOKIE, val);
+    }
+    resp
+}
+
+async fn list_workspaces(headers: HeaderMap, State(state): State<AppState>) -> Response {
+    let principal = match resolve_api_principal(&headers, &state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if !principal.is_human() {
+        let ops = state
+            .engine
+            .store
+            .list_operations(None, 500)
+            .unwrap_or_default();
+        let mut ws: Vec<String> = ops
+            .into_iter()
+            .filter(|op| principal.can_access(&op.created_by))
+            .map(|op| op.workspace)
+            .collect();
+        ws.sort();
+        ws.dedup();
+        return Json(json!({ "workspaces": ws })).into_response();
+    }
+    let mut ws = state.engine.store.list_workspaces().unwrap_or_default();
+    let cwd = std::env::current_dir()
+        .unwrap_or_else(|_| PathBuf::from("."))
+        .to_string_lossy()
+        .into_owned();
+    if !ws.contains(&cwd) {
+        ws.insert(0, cwd);
+    }
+    Json(json!({ "workspaces": ws })).into_response()
+}
+
+#[derive(Deserialize)]
+struct WorkspaceQuery {
+    workspace: Option<String>,
+    include_external: Option<bool>,
+}
+
+async fn discover_presets(
+    headers: HeaderMap,
+    State(state): State<AppState>,
+    Query(q): Query<WorkspaceQuery>,
+) -> Response {
+    if let Err(r) = require_human_principal(&headers, &state) {
+        return r;
+    }
+    let ws = q.workspace.unwrap_or_else(|| {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .to_string_lossy()
+            .into_owned()
+    });
+    let root = PathBuf::from(&ws);
+    let mut presets: Vec<Value> = Vec::new();
+
+    // Detect package.json scripts
+    if let Ok(raw) = std::fs::read_to_string(root.join("package.json")) {
+        if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+            if let Some(scripts) = val.get("scripts").and_then(Value::as_object) {
+                for (name, cmd) in scripts.iter().take(12) {
+                    presets.push(json!({
+                        "source": "package.json",
+                        "label": format!("npm run {name}"),
+                        "command": ["npm", "run", name],
+                        "description": cmd.as_str().unwrap_or(""),
+                    }));
+                }
+            }
+        }
+    }
+    // Detect Cargo.toml
+    if root.join("Cargo.toml").is_file() {
+        presets.push(json!({ "source": "Cargo.toml", "label": "cargo check", "command": ["cargo", "check"], "description": "Check Rust workspace" }));
+        presets.push(json!({ "source": "Cargo.toml", "label": "cargo test", "command": ["cargo", "test"], "description": "Run Rust test suite" }));
+        presets.push(json!({ "source": "Cargo.toml", "label": "cargo build", "command": ["cargo", "build"], "description": "Build Rust workspace" }));
+    }
+    // Detect Makefile targets
+    if let Ok(raw) = std::fs::read_to_string(root.join("Makefile")) {
+        for line in raw.lines() {
+            if let Some((target, _)) = line.split_once(':') {
+                let t = target.trim();
+                if !t.is_empty()
+                    && !t.starts_with('.')
+                    && !t.contains(' ')
+                    && !t.contains('$')
+                    && presets.len() < 24
+                {
+                    presets.push(json!({
+                        "source": "Makefile",
+                        "label": format!("make {t}"),
+                        "command": ["make", t],
+                        "description": format!("Makefile target {t}"),
+                    }));
+                }
+            }
+        }
+    }
+    Json(json!({ "workspace": ws, "presets": presets })).into_response()
+}
+
+async fn inspect_environment(
+    headers: HeaderMap,
+    State(state): State<AppState>,
+    Query(q): Query<WorkspaceQuery>,
+) -> Response {
+    let principal = match resolve_api_principal(&headers, &state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let ws = q.workspace.unwrap_or_else(|| {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .to_string_lossy()
+            .into_owned()
+    });
+    match state
+        .engine
+        .inspect_environment(&principal, &ws, q.include_external.unwrap_or(true))
+    {
+        Ok(snap) => Json(snap).into_response(),
+        Err(e) => map_err(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct ListOpsQuery {
+    workspace: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn list_operations(
+    headers: HeaderMap,
+    State(state): State<AppState>,
+    Query(q): Query<ListOpsQuery>,
+) -> Response {
+    let principal = match resolve_api_principal(&headers, &state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    match state
+        .engine
+        .store
+        .list_operations(q.workspace.as_deref(), q.limit.unwrap_or(100))
+    {
+        Ok(ops) => {
+            let filtered: Vec<_> = ops
+                .into_iter()
+                .filter(|op| principal.can_access(&op.created_by))
+                .collect();
+            Json(json!({ "operations": filtered })).into_response()
+        }
+        Err(e) => map_err(e),
+    }
+}
+
+async fn submit_operation(
+    headers: HeaderMap,
+    State(state): State<AppState>,
+    Json(req): Json<SubmitOperationRequest>,
+) -> Response {
+    if let Err(r) = check_loopback_host(&headers) {
+        return r;
+    }
+    let principal = match resolve_api_principal(&headers, &state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    match state.engine.submit_operation(&principal, req) {
+        Ok(res) => (StatusCode::CREATED, Json(res)).into_response(),
+        Err(e) => map_err(e),
+    }
+}
+
+async fn get_operation(
+    headers: HeaderMap,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    let principal = match resolve_api_principal(&headers, &state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    match (
+        state.engine.get_operation_for_principal(&principal, &id),
+        state.engine.store.list_executions_for_op(&id),
+    ) {
+        (Ok(op), Ok(execs)) => {
+            Json(json!({ "operation": op, "executions": execs })).into_response()
+        }
+        (Err(e), _) | (_, Err(e)) => map_err(e),
+    }
+}
+
+async fn cancel_operation(
+    headers: HeaderMap,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(r) = check_loopback_host(&headers) {
+        return r;
+    }
+    let principal = match resolve_api_principal(&headers, &state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    match state.engine.cancel_operation(&principal, &id) {
+        Ok(op) => Json(op).into_response(),
+        Err(e) => map_err(e),
+    }
+}
+
+async fn attach_continuation(
+    headers: HeaderMap,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<AttachContinuationRequest>,
+) -> Response {
+    if let Err(r) = check_loopback_host(&headers) {
+        return r;
+    }
+    let principal = match resolve_api_principal(&headers, &state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    match state.engine.attach_continuation(&principal, &id, req) {
+        Ok(res) => (StatusCode::CREATED, Json(res)).into_response(),
+        Err(e) => map_err(e),
+    }
+}
+
+async fn retry_operation(
+    headers: HeaderMap,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(r) = check_loopback_host(&headers) {
+        return r;
+    }
+    let principal = match resolve_api_principal(&headers, &state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    match state.engine.retry_operation(&principal, &id) {
+        Ok(exec) => Json(exec).into_response(),
+        Err(e) => map_err(e),
+    }
+}
+
+async fn get_graph(
+    headers: HeaderMap,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    let principal = match resolve_api_principal(&headers, &state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    match state.engine.get_graph_for_principal(&principal, &id) {
+        Ok(g) => Json(g).into_response(),
+        Err(e) => map_err(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct SignalBody {
+    #[serde(default = "default_sigterm")]
+    signal: String,
+}
+fn default_sigterm() -> String {
+    "SIGTERM".into()
+}
+
+async fn signal_execution(
+    headers: HeaderMap,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<SignalBody>,
+) -> Response {
+    if let Err(r) = check_loopback_host(&headers) {
+        return r;
+    }
+    let principal = match resolve_api_principal(&headers, &state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    match state.engine.signal_execution(&principal, &id, &body.signal) {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => map_err(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct InputBody {
+    input: String,
+}
+
+async fn send_input(
+    headers: HeaderMap,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<InputBody>,
+) -> Response {
+    if let Err(r) = check_loopback_host(&headers) {
+        return r;
+    }
+    let principal = match resolve_api_principal(&headers, &state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if let Err(e) = state.engine.get_execution_for_principal(&principal, &id) {
+        return map_err(e);
+    }
+    match state
+        .engine
+        .supervisor
+        .write_input(
+            &id,
+            &principal.id,
+            principal.is_human(),
+            body.input.into_bytes(),
+        )
+        .await
+    {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => map_err(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct ControlBody {
+    action: String, // "take" | "release"
+}
+
+async fn control_execution(
+    headers: HeaderMap,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<ControlBody>,
+) -> Response {
+    if let Err(r) = check_loopback_host(&headers) {
+        return r;
+    }
+    let principal = match resolve_api_principal(&headers, &state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if !principal.is_human() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": "human session required to take/release interactive PTY control"
+            })),
+        )
+            .into_response();
+    }
+    let res = match body.action.as_str() {
+        "take" => state.engine.supervisor.take_control(&id, &principal.id),
+        "release" => state.engine.supervisor.release_control(&id),
+        other => Err(DscrError::InvalidInput(format!("unknown action: {other}"))),
+    };
+    match res {
+        Ok(()) => {
+            if let Ok(ex) = state.engine.store.get_execution(&id) {
+                if let Ok(op) = state.engine.store.get_operation(&ex.op_id) {
+                    let _ = state.engine.store.emit_event(
+                        &op.workspace,
+                        Some(&op.graph_id),
+                        Some(&op.id),
+                        Some(&id),
+                        &principal.id,
+                        if body.action == "take" {
+                            "pty.control_taken"
+                        } else {
+                            "pty.control_released"
+                        },
+                        json!({ "principal": principal.id }),
+                    );
+                }
+            }
+            Json(json!({ "ok": true })).into_response()
+        }
+        Err(e) => map_err(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct LogsQuery {
+    stream: Option<String>,
+    offset: Option<u64>,
+    limit: Option<usize>,
+    tail_bytes: Option<usize>,
+}
+
+async fn get_logs(
+    headers: HeaderMap,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<LogsQuery>,
+) -> Response {
+    let principal = match resolve_api_principal(&headers, &state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if let Err(e) = state.engine.get_execution_for_principal(&principal, &id) {
+        return map_err(e);
+    }
+    let stream = LogStream::parse(q.stream.as_deref().unwrap_or("stdout"));
+    let res = if let Some(off) = q.offset {
+        state
+            .engine
+            .store
+            .logs()
+            .read_range(&id, stream, off, q.limit.unwrap_or(65536))
+    } else {
+        state
+            .engine
+            .store
+            .logs()
+            .read_tail(&id, stream, q.tail_bytes.unwrap_or(65536))
+    };
+    match res {
+        Ok(chunk) => Json(json!({
+            "exec_id": id,
+            "stream": stream.as_str(),
+            "offset": chunk.offset,
+            "next_offset": chunk.next_offset,
+            "total_bytes": chunk.total_bytes,
+            "text": String::from_utf8_lossy(&chunk.data),
+        }))
+        .into_response(),
+        Err(e) => map_err(e),
+    }
+}
+
+async fn ws_attach(
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+    State(state): State<AppState>,
+    Path(exec_id): Path<String>,
+) -> Response {
+    let principal = match resolve_api_principal(&headers, &state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if let Err(e) = state
+        .engine
+        .get_execution_for_principal(&principal, &exec_id)
+    {
+        return map_err(e);
+    }
+    ws.on_upgrade(move |socket| handle_ws_attach(socket, state, exec_id, principal))
+}
+
+async fn handle_ws_attach(
+    socket: WebSocket,
+    state: AppState,
+    exec_id: String,
+    principal: Principal,
+) {
+    let (mut sender, mut receiver) = socket.split();
+    let sub = state.engine.supervisor.subscribe_output(&exec_id);
+    let (replay, mut rx, interactive) = match sub {
+        Ok(v) => v,
+        Err(_) => {
+            // Fall back to historical log replay for settled executions
+            let text = state
+                .engine
+                .store
+                .logs()
+                .read_tail(&exec_id, LogStream::Pty, 65536)
+                .ok()
+                .filter(|c| !c.data.is_empty())
+                .or_else(|| {
+                    state
+                        .engine
+                        .store
+                        .logs()
+                        .read_tail(&exec_id, LogStream::Stdout, 65536)
+                        .ok()
+                })
+                .map(|c| String::from_utf8_lossy(&c.data).into_owned())
+                .unwrap_or_default();
+            let _ = sender
+                .send(Message::Text(
+                    json!({ "type": "replay", "data": text, "live": false })
+                        .to_string()
+                        .into(),
+                ))
+                .await;
+            return;
+        }
+    };
+
+    let _ = sender
+        .send(Message::Text(
+            json!({
+                "type": "replay",
+                "data": String::from_utf8_lossy(&replay),
+                "live": true,
+                "interactive": interactive,
+            })
+            .to_string()
+            .into(),
+        ))
+        .await;
+
+    let send_task = tokio::spawn(async move {
+        while let Ok(frame) = rx.recv().await {
+            let msg = json!({
+                "type": "output",
+                "stream": frame.stream.as_str(),
+                "data": String::from_utf8_lossy(&frame.data),
+                "offset": frame.offset,
+            });
+            if sender
+                .send(Message::Text(msg.to_string().into()))
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+
+    while let Some(Ok(msg)) = receiver.next().await {
+        if let Message::Text(txt) = msg {
+            if let Ok(val) = serde_json::from_str::<Value>(&txt) {
+                match val.get("type").and_then(Value::as_str) {
+                    Some("input") => {
+                        if let Some(data) = val.get("data").and_then(Value::as_str) {
+                            let _ = state
+                                .engine
+                                .supervisor
+                                .write_input(
+                                    &exec_id,
+                                    &principal.id,
+                                    principal.is_human(),
+                                    data.as_bytes().to_vec(),
+                                )
+                                .await;
+                        }
+                    }
+                    Some("resize") => {
+                        if let (Some(c), Some(r)) = (
+                            val.get("cols").and_then(Value::as_u64),
+                            val.get("rows").and_then(Value::as_u64),
+                        ) {
+                            let _ = state
+                                .engine
+                                .supervisor
+                                .resize_pty(&exec_id, c as u16, r as u16)
+                                .await;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    send_task.abort();
+}
+
+async fn poll_events(
+    headers: HeaderMap,
+    State(state): State<AppState>,
+    Json(req): Json<PollEventsRequest>,
+) -> Response {
+    let principal = match resolve_api_principal(&headers, &state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    match state.engine.poll_events(&principal, req).await {
+        Ok(resp) => Json(resp).into_response(),
+        Err(e) => map_err(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct SseQuery {
+    after_event: Option<i64>,
+    workspace: Option<String>,
+}
+
+async fn sse_events(
+    headers: HeaderMap,
+    State(state): State<AppState>,
+    Query(q): Query<SseQuery>,
+) -> Response {
+    let principal = match resolve_api_principal(&headers, &state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<SseEvent, Infallible>>(128);
+    let after = q.after_event.unwrap_or(0);
+    let ws_filter = q.workspace.clone();
+    let engine = state.engine.clone();
+
+    tokio::spawn(async move {
+        // Backlog (principal-filtered)
+        if let Ok(backlog) = engine
+            .store
+            .query_events(after, ws_filter.as_deref(), None, 200)
+        {
+            for ev in backlog {
+                if !engine.can_access_event(&principal, &ev) {
+                    continue;
+                }
+                if let Ok(s) = serde_json::to_string(&ev) {
+                    if tx
+                        .send(Ok(SseEvent::default().event("event").data(s)))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            }
+        }
+        let mut sub = engine.store.subscribe_events();
+        while let Ok(ev) = sub.recv().await {
+            if ws_filter.as_deref().is_some_and(|w| w != ev.workspace) {
+                continue;
+            }
+            if !engine.can_access_event(&principal, &ev) {
+                continue;
+            }
+            if let Ok(s) = serde_json::to_string(&ev) {
+                if tx
+                    .send(Ok(SseEvent::default().event("event").data(s)))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }
+    });
+
+    Sse::new(ReceiverStream::new(rx))
+        .keep_alive(KeepAlive::default())
+        .into_response()
+}
+
+#[derive(Deserialize)]
+struct ApprovalsQuery {
+    pending_only: Option<bool>,
+}
+
+async fn list_approvals(
+    headers: HeaderMap,
+    State(state): State<AppState>,
+    Query(q): Query<ApprovalsQuery>,
+) -> Response {
+    let principal = match resolve_api_principal(&headers, &state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    match state
+        .engine
+        .store
+        .list_approvals(q.pending_only.unwrap_or(false))
+    {
+        Ok(list) => {
+            let enriched: Vec<Value> = list
+                .into_iter()
+                .filter(|a| principal.can_access(&a.requested_by))
+                .map(|a| {
+                    let op = state.engine.store.get_operation(&a.op_id).ok();
+                    json!({ "approval": a, "operation": op })
+                })
+                .collect();
+            Json(json!({ "approvals": enriched })).into_response()
+        }
+        Err(e) => map_err(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct DecideBody {
+    approve: bool,
+    note: Option<String>,
+    #[serde(default)]
+    save_rule: bool,
+}
+
+async fn decide_approval(
+    headers: HeaderMap,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<DecideBody>,
+) -> Response {
+    if let Err(r) = check_loopback_host(&headers) {
+        return r;
+    }
+    let principal = match resolve_api_principal(&headers, &state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if !principal.is_human() && !principal.has_scope("approve") {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": "human session required to decide approvals (use the Web UI or an interactive terminal 'dscr approve')"
+            })),
+        )
+            .into_response();
+    }
+    match state
+        .engine
+        .decide_approval(&principal, &id, body.approve, body.note, body.save_rule)
+    {
+        Ok(apr) => Json(apr).into_response(),
+        Err(e) => map_err(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct PolicyEvalBody {
+    principal_id: String,
+    workspace: String,
+    command: Vec<String>,
+    #[serde(default)]
+    interactive: bool,
+}
+
+async fn evaluate_policy(
+    headers: HeaderMap,
+    State(state): State<AppState>,
+    Json(body): Json<PolicyEvalBody>,
+) -> Response {
+    if let Err(r) = require_human_principal(&headers, &state) {
+        return r;
+    }
+    let p = if body.principal_id.starts_with("human:") {
+        Principal::human(body.principal_id)
+    } else {
+        let rest = body
+            .principal_id
+            .strip_prefix("agent:")
+            .unwrap_or(&body.principal_id);
+        let mut parts = rest.splitn(2, ':');
+        let platform = parts.next().unwrap_or("unknown");
+        let session = parts.next().map(str::to_string);
+        Principal::agent(platform, session)
+    };
+    let dec =
+        state
+            .engine
+            .policy
+            .evaluate_execute(&p, &body.workspace, &body.command, body.interactive);
+    Json(dec).into_response()
+}
+
+// --- Policy Rule Management (Root / Human Only) ---
+
+async fn list_policy_rules(headers: HeaderMap, State(state): State<AppState>) -> Response {
+    if let Err(r) = require_human_principal(&headers, &state) {
+        return r;
+    }
+    let rules = state.engine.policy.list_rules();
+    Json(json!({ "rules": rules })).into_response()
+}
+
+#[derive(Deserialize)]
+struct AddPolicyRuleBody {
+    id: Option<String>,
+    effect: PolicyEffect,
+    #[serde(default)]
+    principals: Vec<String>,
+    #[serde(default)]
+    workspaces: Vec<String>,
+    #[serde(default)]
+    command_prefix: Vec<Vec<String>>,
+    #[serde(default)]
+    command_regex: Option<String>,
+    #[serde(default)]
+    interactive: Option<bool>,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+async fn add_policy_rule(
+    headers: HeaderMap,
+    State(state): State<AppState>,
+    Json(body): Json<AddPolicyRuleBody>,
+) -> Response {
+    if let Err(r) = check_loopback_host(&headers) {
+        return r;
+    }
+    if let Err(r) = require_human_principal(&headers, &state) {
+        return r;
+    }
+    let rule = PolicyRule {
+        id: body
+            .id
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| new_id("rule")),
+        effect: body.effect,
+        principals: body.principals,
+        workspaces: body.workspaces,
+        command_prefix: body.command_prefix,
+        command_regex: body.command_regex.filter(|s| !s.trim().is_empty()),
+        interactive: body.interactive,
+        reason: body.reason.filter(|s| !s.trim().is_empty()),
+    };
+    match state.engine.policy.add_rule(rule.clone(), true) {
+        Ok(()) => (StatusCode::CREATED, Json(json!({ "rule": rule }))).into_response(),
+        Err(e) => map_err(e),
+    }
+}
+
+async fn update_policy_rule(
+    headers: HeaderMap,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<AddPolicyRuleBody>,
+) -> Response {
+    if let Err(r) = check_loopback_host(&headers) {
+        return r;
+    }
+    if let Err(r) = require_human_principal(&headers, &state) {
+        return r;
+    }
+    let rule = PolicyRule {
+        id: id.clone(),
+        effect: body.effect,
+        principals: body.principals,
+        workspaces: body.workspaces,
+        command_prefix: body.command_prefix,
+        command_regex: body.command_regex.filter(|s| !s.trim().is_empty()),
+        interactive: body.interactive,
+        reason: body.reason.filter(|s| !s.trim().is_empty()),
+    };
+    match state.engine.policy.update_rule(&id, rule.clone(), true) {
+        Ok(true) => Json(json!({ "rule": rule })).into_response(),
+        Ok(false) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("policy rule '{id}' not found") })),
+        )
+            .into_response(),
+        Err(e) => map_err(e),
+    }
+}
+
+async fn delete_policy_rule(
+    headers: HeaderMap,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(r) = check_loopback_host(&headers) {
+        return r;
+    }
+    if let Err(r) = require_human_principal(&headers, &state) {
+        return r;
+    }
+    match state.engine.policy.remove_rule(&id, true) {
+        Ok(true) => Json(json!({ "ok": true, "deleted": id })).into_response(),
+        Ok(false) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("policy rule '{id}' not found") })),
+        )
+            .into_response(),
+        Err(e) => map_err(e),
+    }
+}
+
+// --- Agent Key Coining & Management (Root / Human Only) ---
+
+async fn list_tokens(headers: HeaderMap, State(state): State<AppState>) -> Response {
+    if let Err(r) = require_human_principal(&headers, &state) {
+        return r;
+    }
+    match state.engine.store.list_tokens() {
+        Ok(tokens) => Json(json!({ "tokens": tokens })).into_response(),
+        Err(e) => map_err(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct PreauthRuleSpec {
+    command_prefix: Vec<String>,
+    #[serde(default)]
+    workspaces: Vec<String>,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CreateTokenBody {
+    agent_platform: String,
+    #[serde(default)]
+    label: Option<String>,
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    preauthorizations: Vec<PreauthRuleSpec>,
+}
+
+async fn create_token(
+    headers: HeaderMap,
+    State(state): State<AppState>,
+    Json(body): Json<CreateTokenBody>,
+) -> Response {
+    if let Err(r) = check_loopback_host(&headers) {
+        return r;
+    }
+    let human = match require_human_principal(&headers, &state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let platform = sanitize_agent_hint(&body.agent_platform);
+    let session_id = body
+        .session_id
+        .as_deref()
+        .map(sanitize_agent_hint)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| new_id("key"));
+    let principal = Principal::agent(platform, Some(session_id));
+    let raw_token = new_secret_token("dscr_tok");
+    let record = match state.engine.store.store_token_with_meta(
+        &raw_token,
+        &principal,
+        body.label.filter(|s| !s.trim().is_empty()),
+        "ui",
+    ) {
+        Ok(r) => r,
+        Err(e) => return map_err(e),
+    };
+
+    let mut created_rules = Vec::new();
+    for pre in body.preauthorizations {
+        let prefix: Vec<String> = pre
+            .command_prefix
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if prefix.is_empty() {
+            continue;
+        }
+        let rule = PolicyRule {
+            id: new_id("preauth"),
+            effect: PolicyEffect::Allow,
+            principals: vec![principal.id.clone()],
+            workspaces: pre.workspaces,
+            command_prefix: vec![prefix],
+            command_regex: None,
+            interactive: None,
+            reason: pre.reason.filter(|s| !s.trim().is_empty()).or_else(|| {
+                Some(format!(
+                    "Preauthorized for {} by {}",
+                    principal.id, human.id
+                ))
+            }),
+        };
+        if state.engine.policy.add_rule(rule.clone(), true).is_ok() {
+            created_rules.push(rule);
+        }
+    }
+
+    (
+        StatusCode::CREATED,
+        Json(json!({
+            "token": raw_token,
+            "record": record,
+            "principal": principal,
+            "rules_created": created_rules,
+        })),
+    )
+        .into_response()
+}
+
+async fn revoke_token(
+    headers: HeaderMap,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(r) = check_loopback_host(&headers) {
+        return r;
+    }
+    if let Err(r) = require_human_principal(&headers, &state) {
+        return r;
+    }
+    match state.engine.store.revoke_token(&id) {
+        Ok(true) => Json(json!({ "ok": true, "revoked": id })).into_response(),
+        Ok(false) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("active token '{id}' not found") })),
+        )
+            .into_response(),
+        Err(e) => map_err(e),
+    }
+}
+
+async fn export_bundle(
+    headers: HeaderMap,
+    State(state): State<AppState>,
+    Query(q): Query<WorkspaceQuery>,
+) -> Response {
+    if let Err(r) = require_human_principal(&headers, &state) {
+        return r;
+    }
+    match state
+        .engine
+        .store
+        .export_audit_bundle(q.workspace.as_deref())
+    {
+        Ok(b) => Json(b).into_response(),
+        Err(e) => map_err(e),
+    }
+}
+
+// --- Built-in `genai` Chat Endpoints (Root / Human Only) ---
+
+async fn chat_providers(headers: HeaderMap, State(state): State<AppState>) -> Response {
+    if let Err(r) = require_human_principal(&headers, &state) {
+        return r;
+    }
+    let providers = discover_providers();
+    let any_configured = providers.iter().any(|p| p.configured);
+    Json(json!({
+        "available": any_configured,
+        "providers": providers,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct ChatModelsQuery {
+    provider: String,
+    #[serde(default)]
+    refresh: bool,
+}
+
+async fn chat_models(
+    headers: HeaderMap,
+    State(state): State<AppState>,
+    Query(q): Query<ChatModelsQuery>,
+) -> Response {
+    if let Err(r) = require_human_principal(&headers, &state) {
+        return r;
+    }
+    match list_provider_models(&q.provider, q.refresh).await {
+        Ok(models) => Json(json!({
+            "provider": q.provider,
+            "models": models,
+        }))
+        .into_response(),
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({
+                "provider": q.provider,
+                "models": [],
+                "error": e.to_string(),
+            })),
+        )
+            .into_response(),
+    }
+}
+
+async fn list_chat_sessions(
+    headers: HeaderMap,
+    State(state): State<AppState>,
+    Query(q): Query<WorkspaceQuery>,
+) -> Response {
+    if let Err(r) = require_human_principal(&headers, &state) {
+        return r;
+    }
+    match state
+        .engine
+        .store
+        .list_chat_sessions(q.workspace.as_deref())
+    {
+        Ok(sessions) => Json(json!({ "sessions": sessions })).into_response(),
+        Err(e) => map_err(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct CreateChatBody {
+    workspace: Option<String>,
+    title: Option<String>,
+    provider: String,
+    model: String,
+}
+
+async fn create_chat_session(
+    headers: HeaderMap,
+    State(state): State<AppState>,
+    Json(body): Json<CreateChatBody>,
+) -> Response {
+    if let Err(r) = check_loopback_host(&headers) {
+        return r;
+    }
+    if let Err(r) = require_human_principal(&headers, &state) {
+        return r;
+    }
+    let ws = body.workspace.unwrap_or_else(|| {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .to_string_lossy()
+            .into_owned()
+    });
+    match dscr_chat::create_session(&state.engine, ws, body.title, body.provider, body.model) {
+        Ok(s) => (StatusCode::CREATED, Json(s)).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn get_chat_session(
+    headers: HeaderMap,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(r) = require_human_principal(&headers, &state) {
+        return r;
+    }
+    match (
+        state.engine.store.get_chat_session(&id),
+        state.engine.store.list_chat_messages(&id),
+    ) {
+        (Ok(session), Ok(messages)) => {
+            Json(json!({ "session": session, "messages": messages })).into_response()
+        }
+        (Err(e), _) | (_, Err(e)) => map_err(e),
+    }
+}
+
+async fn delete_chat_session(
+    headers: HeaderMap,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(r) = check_loopback_host(&headers) {
+        return r;
+    }
+    if let Err(r) = require_human_principal(&headers, &state) {
+        return r;
+    }
+    match state.engine.store.delete_chat_session(&id) {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => map_err(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct PostChatMessageBody {
+    text: String,
+    #[serde(default = "default_max_tool_turns")]
+    max_tool_turns: usize,
+}
+fn default_max_tool_turns() -> usize {
+    12
+}
+
+async fn post_chat_message(
+    headers: HeaderMap,
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+    Json(body): Json<PostChatMessageBody>,
+) -> Response {
+    if let Err(r) = check_loopback_host(&headers) {
+        return r;
+    }
+    if let Err(r) = require_human_principal(&headers, &state) {
+        return r;
+    }
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<SseEvent, Infallible>>(64);
+    let cancel = CancellationToken::new();
+    state
+        .chat_cancels
+        .lock()
+        .unwrap()
+        .insert(session_id.clone(), cancel.clone());
+    let cancels = state.chat_cancels.clone();
+    let engine = state.engine.clone();
+    let sid = session_id.clone();
+
+    tokio::spawn(async move {
+        let tx_ev = tx.clone();
+        let res = run_chat_turn(
+            &engine,
+            &sid,
+            &body.text,
+            body.max_tool_turns,
+            cancel,
+            move |ev| {
+                if let Ok(data) = serde_json::to_string(&ev) {
+                    let _ = tx_ev.try_send(Ok(SseEvent::default().event("chat").data(data)));
+                }
+            },
+        )
+        .await;
+        if let Err(e) = res {
+            let err_json = json!({ "type": "error", "message": e.to_string() }).to_string();
+            let _ = tx
+                .send(Ok(SseEvent::default().event("chat").data(err_json)))
+                .await;
+            let done_json = json!({ "type": "done" }).to_string();
+            let _ = tx
+                .send(Ok(SseEvent::default().event("chat").data(done_json)))
+                .await;
+        }
+        cancels.lock().unwrap().remove(&sid);
+    });
+
+    Sse::new(ReceiverStream::new(rx))
+        .keep_alive(KeepAlive::default())
+        .into_response()
+}
+
+async fn cancel_chat_turn(
+    headers: HeaderMap,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(r) = check_loopback_host(&headers) {
+        return r;
+    }
+    if let Err(r) = require_human_principal(&headers, &state) {
+        return r;
+    }
+    if let Some(tok) = state.chat_cancels.lock().unwrap().remove(&id) {
+        tok.cancel();
+    }
+    Json(json!({ "ok": true })).into_response()
+}
+
+// --- MCP Streamable HTTP ---
+
+async fn mcp_http_post(
+    headers: HeaderMap,
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Err(r) = check_loopback_host(&headers) {
+        return r;
+    }
+    let (principal, assigned_key) = match resolve_or_assign_mcp_principal(&headers, &state, &body) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let mut resp = match handle_jsonrpc(&state.engine, &principal, body).await {
+        Some(mut rpc_resp) => {
+            if let Some(ref key) = assigned_key {
+                if let Some(result_obj) = rpc_resp.get_mut("result").and_then(Value::as_object_mut)
+                {
+                    result_obj.insert(
+                        "_meta".into(),
+                        json!({
+                            "dscr_agent_key": key,
+                            "principal_id": principal.id,
+                        }),
+                    );
+                }
+            }
+            Json(rpc_resp).into_response()
+        }
+        None => StatusCode::ACCEPTED.into_response(),
+    };
+    if let Some(ref key) = assigned_key {
+        if let Ok(val) = header::HeaderValue::from_str(key) {
+            resp.headers_mut().insert(
+                header::HeaderName::from_static(MCP_SESSION_HEADER),
+                val.clone(),
+            );
+            resp.headers_mut()
+                .insert(header::HeaderName::from_static(AGENT_KEY_HEADER), val);
+        }
+        if let Ok(pid) = header::HeaderValue::from_str(&principal.id) {
+            resp.headers_mut()
+                .insert(header::HeaderName::from_static(PRINCIPAL_ID_HEADER), pid);
+        }
+    }
+    resp
+}
+
+// --- Embedded Web UI & One-Time Password Auto-Login ---
+
+fn extract_query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == key {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+async fn serve_embedded_ui(
+    headers: HeaderMap,
+    State(state): State<AppState>,
+    uri: axum::http::Uri,
+) -> Response {
+    // One-time password auto-login: exchange ?otp=... for an HttpOnly; SameSite=Strict cookie key
+    // and redirect to `/` so the OTP is stripped from the browser URL and never reused.
+    if let Some(otp) = uri.query().and_then(|q| extract_query_param(q, "otp")) {
+        if let Err(r) = check_loopback_host(&headers) {
+            return r;
+        }
+        if consume_otp(&state, otp) {
+            let cookie = issue_human_session_cookie(&state);
+            let mut resp = (StatusCode::SEE_OTHER, [(header::LOCATION, "/")]).into_response();
+            if let Ok(val) = header::HeaderValue::from_str(&cookie) {
+                resp.headers_mut().append(header::SET_COOKIE, val);
+            }
+            return resp;
+        }
+        return (
+            StatusCode::SEE_OTHER,
+            [(header::LOCATION, "/?auth_error=invalid_otp")],
+        )
+            .into_response();
+    }
+
+    if !EMBEDDED_UI_AVAILABLE {
+        return (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+            "<!doctype html><html><body style='font-family:sans-serif;padding:2rem;background:#0f172a;color:#e2e8f0'>\
+             <h1>Deep Screen Daemon Running</h1>\
+             <p>Web UI bundle not embedded yet. Run <code>npm run build:server && cargo build</code>.</p>\
+             <p>API health: <a style='color:#38bdf8' href='/api/v1/health'>/api/v1/health</a></p>\
+             </body></html>",
+        )
+            .into_response();
+    }
+    let req_path = uri.path();
+    let candidate = if req_path == "/" {
+        "/index.html"
+    } else {
+        req_path
+    };
+    if let Some((mime, bytes)) = lookup_embedded_asset(candidate) {
+        return (StatusCode::OK, [(header::CONTENT_TYPE, mime)], bytes).into_response();
+    }
+    // SPA fallback to index.html
+    if let Some((mime, bytes)) = lookup_embedded_asset("/index.html") {
+        return (StatusCode::OK, [(header::CONTENT_TYPE, mime)], bytes).into_response();
+    }
+    StatusCode::NOT_FOUND.into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dscr_policy::PolicyEngine;
+    use dscr_store::Store;
+    use tokio::net::TcpListener;
+
+    async fn spawn_test_server() -> (String, String, String, Arc<Engine>) {
+        let dir = std::env::temp_dir().join(format!("dscr-shield-test-{}", ulid::Ulid::new()));
+        let store = Arc::new(Store::open(&dir).expect("open store"));
+        let policy = Arc::new(PolicyEngine::load_or_default(None).expect("default policy"));
+        let engine = Engine::new(store, policy);
+        let human_token = generate_human_session_token();
+        let startup_otp = generate_login_otp();
+        let mut pending_otps = HashSet::new();
+        pending_otps.insert(startup_otp.clone());
+        let state = AppState {
+            engine: engine.clone(),
+            started_at_ms: dscr_core::now_ms(),
+            chat_cancels: Arc::new(Mutex::new(HashMap::new())),
+            human_session_token: human_token.clone(),
+            pending_otps: Arc::new(Mutex::new(pending_otps)),
+            human_session_cookies: Arc::new(Mutex::new(HashSet::new())),
+            allow_unauthenticated_human: false,
+        };
+        let app = build_router(state);
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{addr}"), human_token, startup_otp, engine)
+    }
+
+    #[tokio::test]
+    async fn otp_auto_login_exchanges_cookie_once_and_rejects_unauthenticated_api() {
+        let (base, _human_token, startup_otp, _engine) = spawn_test_server().await;
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+
+        // 1. Bare GET / (even with browser headers) must NEVER set a human session cookie
+        let bare_get = client
+            .get(format!("{base}/"))
+            .header(header::ACCEPT, "text/html,application/xhtml+xml")
+            .header("sec-fetch-mode", "navigate")
+            .header(header::USER_AGENT, "Mozilla/5.0")
+            .send()
+            .await
+            .expect("bare get");
+        assert!(bare_get.headers().get(header::SET_COOKIE).is_none());
+
+        // 2. Unauthenticated API calls must fail closed with 401
+        let unauth_ops = client
+            .get(format!("{base}/api/v1/operations"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth_ops.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        let spoofed_agent = client
+            .get(format!("{base}/api/v1/operations"))
+            .header("x-dscr-agent", "claude-code")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(spoofed_agent.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        // 3. Health reports authenticated=false before OTP login
+        let health_before: Value = client
+            .get(format!("{base}/api/v1/health"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(health_before["authenticated"], false);
+
+        // 4. GET /?otp=<startup_otp> exchanges the OTP for a fresh HttpOnly SameSite=Strict cookie & redirects to /
+        let otp_resp = client
+            .get(format!("{base}/?otp={startup_otp}"))
+            .send()
+            .await
+            .expect("otp login");
+        assert_eq!(otp_resp.status(), reqwest::StatusCode::SEE_OTHER);
+        assert_eq!(otp_resp.headers().get(header::LOCATION).unwrap(), "/");
+        let set_cookie = otp_resp
+            .headers()
+            .get(header::SET_COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .expect("human session cookie")
+            .to_string();
+        assert!(set_cookie.starts_with(&format!("{HUMAN_SESSION_COOKIE}=dscr_sess_")));
+        assert!(set_cookie.contains("HttpOnly"));
+        assert!(set_cookie.contains("SameSite=Strict"));
+        let cookie_pair = set_cookie.split(';').next().unwrap().to_string();
+
+        // 5. Reusing the exact same OTP must fail (no cookie set, redirects with error)
+        let replay_resp = client
+            .get(format!("{base}/?otp={startup_otp}"))
+            .send()
+            .await
+            .expect("otp replay");
+        assert_eq!(replay_resp.status(), reqwest::StatusCode::SEE_OTHER);
+        assert!(replay_resp.headers().get(header::SET_COOKIE).is_none());
+        assert_eq!(
+            replay_resp.headers().get(header::LOCATION).unwrap(),
+            "/?auth_error=invalid_otp"
+        );
+
+        // 6. The exchanged cookie authenticates as root human
+        let health_after: Value = client
+            .get(format!("{base}/api/v1/health"))
+            .header(header::COOKIE, &cookie_pair)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(health_after["authenticated"], true);
+        assert_eq!(health_after["is_human"], true);
+    }
+
+    #[tokio::test]
+    async fn mcp_auto_assigns_key_and_enforces_strict_principal_isolation() {
+        let (base, human_token, _startup_otp, _engine) = spawn_test_server().await;
+        let client = reqwest::Client::new();
+
+        // 1. Agent A connects to POST /mcp without a key -> server auto-assigns a unique key
+        let init_a = client
+            .post(format!("{base}/mcp"))
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "clientInfo": { "name": "agent-alpha" } }
+            }))
+            .send()
+            .await
+            .expect("init a");
+        assert_eq!(init_a.status(), reqwest::StatusCode::OK);
+        let key_a = init_a
+            .headers()
+            .get(MCP_SESSION_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .expect("auto-assigned Mcp-Session-Id")
+            .to_string();
+        assert!(key_a.starts_with("dscr_tok_"));
+        let init_a_body: Value = init_a.json().await.unwrap();
+        let principal_a = init_a_body["result"]["_meta"]["principal_id"]
+            .as_str()
+            .expect("principal_a")
+            .to_string();
+        assert!(principal_a.starts_with("agent:agent-alpha:auto_"));
+
+        // 2. Agent A submits a command using its auto-assigned key -> awaiting_approval
+        let sub_a = client
+            .post(format!("{base}/mcp"))
+            .header(MCP_SESSION_HEADER, &key_a)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "submit_operation",
+                    "arguments": {
+                        "workspace": "/tmp",
+                        "command": ["echo", "secret-from-alpha"],
+                        "intent_summary": "Alpha command"
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(sub_a.status(), reqwest::StatusCode::OK);
+        let sub_a_json: Value = sub_a.json().await.unwrap();
+        let parsed_a: Value =
+            serde_json::from_str(sub_a_json["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(parsed_a["operation"]["created_by"], principal_a);
+        assert_eq!(parsed_a["operation"]["state"], "awaiting_approval");
+        let op_a = parsed_a["operation"]["id"].as_str().unwrap().to_string();
+        let graph_a = parsed_a["operation"]["graph_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let apr_a = parsed_a["approval"]["id"].as_str().unwrap().to_string();
+
+        // 3. Agent A CANNOT self-approve its own command (403)
+        let self_approve = client
+            .post(format!("{base}/api/v1/approvals/{apr_a}/decide"))
+            .header(header::AUTHORIZATION, format!("Bearer {key_a}"))
+            .json(&json!({ "approve": true }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(self_approve.status(), reqwest::StatusCode::FORBIDDEN);
+
+        // 4. Root human approves Agent A's command -> runs and produces stdout
+        let ok_approve = client
+            .post(format!("{base}/api/v1/approvals/{apr_a}/decide"))
+            .header(HUMAN_TOKEN_HEADER, &human_token)
+            .json(&json!({ "approve": true, "note": "verified human" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_approve.status(), reqwest::StatusCode::OK);
+
+        // Wait for Agent A's command to settle via Agent A's own wait_for_operation
+        let wait_a: Value = client
+            .post(format!("{base}/mcp"))
+            .header(header::AUTHORIZATION, format!("Bearer {key_a}"))
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "wait_for_operation",
+                    "arguments": { "op_id": op_a, "timeout_ms": 5000 }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let wait_a_parsed: Value =
+            serde_json::from_str(wait_a["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(wait_a_parsed["operation"]["state"], "succeeded");
+        let exec_a = wait_a_parsed["latest_execution"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(wait_a_parsed["stdout"]
+            .as_str()
+            .unwrap()
+            .contains("secret-from-alpha"));
+
+        // 5. Agent B connects without a key -> gets its OWN distinct auto-assigned key
+        let init_b = client
+            .post(format!("{base}/mcp"))
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "clientInfo": { "name": "agent-beta" } }
+            }))
+            .send()
+            .await
+            .unwrap();
+        let key_b = init_b
+            .headers()
+            .get(MCP_SESSION_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .unwrap()
+            .to_string();
+        assert_ne!(key_a, key_b);
+
+        // 6. Agent B MUST NOT be able to access Agent A's operation, logs, graph, or events!
+        let op_get_b = client
+            .get(format!("{base}/api/v1/operations/{op_a}"))
+            .header(header::AUTHORIZATION, format!("Bearer {key_b}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(op_get_b.status(), reqwest::StatusCode::FORBIDDEN);
+
+        let logs_get_b = client
+            .get(format!("{base}/api/v1/executions/{exec_a}/logs"))
+            .header(header::AUTHORIZATION, format!("Bearer {key_b}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(logs_get_b.status(), reqwest::StatusCode::FORBIDDEN);
+
+        let mcp_logs_b: Value = client
+            .post(format!("{base}/mcp"))
+            .header(header::AUTHORIZATION, format!("Bearer {key_b}"))
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": { "name": "get_execution_logs", "arguments": { "exec_id": exec_a } }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(mcp_logs_b["result"]["isError"], true);
+
+        let mcp_graph_b: Value = client
+            .post(format!("{base}/mcp"))
+            .header(header::AUTHORIZATION, format!("Bearer {key_b}"))
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": { "name": "get_graph", "arguments": { "graph_id": graph_a } }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(mcp_graph_b["result"]["isError"], true);
+
+        let mcp_env_b: Value = client
+            .post(format!("{base}/mcp"))
+            .header(header::AUTHORIZATION, format!("Bearer {key_b}"))
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": { "name": "inspect_environment", "arguments": { "workspace": "/tmp" } }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let env_b_parsed: Value =
+            serde_json::from_str(mcp_env_b["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(
+            env_b_parsed["recent_completed"].as_array().unwrap().len(),
+            0
+        );
+
+        // 7. Root human CAN read Agent A's operation & logs
+        let root_logs = client
+            .get(format!("{base}/api/v1/executions/{exec_a}/logs"))
+            .header(HUMAN_TOKEN_HEADER, &human_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(root_logs.status(), reqwest::StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn ui_coined_key_with_preauthorization_and_revocation() {
+        let (base, human_token, _startup_otp, _engine) = spawn_test_server().await;
+        let client = reqwest::Client::new();
+
+        // 1. Root user coins an agent key with a standing preauthorization for `echo` in `/tmp`
+        let coin_resp = client
+            .post(format!("{base}/api/v1/tokens"))
+            .header(HUMAN_TOKEN_HEADER, &human_token)
+            .json(&json!({
+                "agent_platform": "trusted-bot",
+                "label": "CI Runner",
+                "preauthorizations": [
+                    { "command_prefix": ["echo"], "workspaces": ["/tmp"] }
+                ]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(coin_resp.status(), reqwest::StatusCode::CREATED);
+        let coin_json: Value = coin_resp.json().await.unwrap();
+        let coined_key = coin_json["token"].as_str().unwrap().to_string();
+        let token_id = coin_json["record"]["id"].as_str().unwrap().to_string();
+
+        // 2. Agent uses coined key on /mcp to run `echo` -> preauthorized (runs immediately, no approval!)
+        let sub = client
+            .post(format!("{base}/mcp"))
+            .header(header::AUTHORIZATION, format!("Bearer {coined_key}"))
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "submit_operation",
+                    "arguments": {
+                        "workspace": "/tmp",
+                        "command": ["echo", "preauthorized-ok"],
+                        "intent_summary": "Preauthorized test"
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        let parsed: Value =
+            serde_json::from_str(sub["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(parsed["decision"]["effect"], "allow");
+        assert!(parsed["approval"].is_null());
+
+        // 3. Root user revokes the key -> subsequent MCP calls return 401 Unauthorized
+        let rev = client
+            .delete(format!("{base}/api/v1/tokens/{token_id}"))
+            .header(HUMAN_TOKEN_HEADER, &human_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rev.status(), reqwest::StatusCode::OK);
+
+        let after_rev = client
+            .post(format!("{base}/mcp"))
+            .header(header::AUTHORIZATION, format!("Bearer {coined_key}"))
+            .json(&json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(after_rev.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        // 4. Root user can list, update (PUT), and delete standing preauthorization policies
+        let list_rules: Value = client
+            .get(format!("{base}/api/v1/policy/rules"))
+            .header(HUMAN_TOKEN_HEADER, &human_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let preauth_id = list_rules["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"].as_str().unwrap_or("").starts_with("preauth_"))
+            .expect("preauth rule")["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let put_resp = client
+            .put(format!("{base}/api/v1/policy/rules/{preauth_id}"))
+            .header(HUMAN_TOKEN_HEADER, &human_token)
+            .json(&json!({
+                "effect": "allow",
+                "principals": ["agent:trusted-bot:*"],
+                "workspaces": ["/tmp"],
+                "command_prefix": [["echo"], ["printf"]],
+                "reason": "Edited standing preauthorization"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(put_resp.status(), reqwest::StatusCode::OK);
+        let put_json: Value = put_resp.json().await.unwrap();
+        assert_eq!(
+            put_json["rule"]["command_prefix"].as_array().unwrap().len(),
+            2
+        );
+
+        let del_resp = client
+            .delete(format!("{base}/api/v1/policy/rules/{preauth_id}"))
+            .header(HUMAN_TOKEN_HEADER, &human_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del_resp.status(), reqwest::StatusCode::OK);
+    }
+}

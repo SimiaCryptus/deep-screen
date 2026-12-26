@@ -1,0 +1,33 @@
+[package]
+name = "dscr-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Deep Screen native CLI, Axum HTTP/SSE/WS/MCP daemon, embedded Web UI, and optional shim"
+
+[[bin]]
+name = "dscr"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+clap.workspace = true
+dscr-chat = { path = "../dscr-chat" }
+dscr-core = { path = "../dscr-core" }
+dscr-graph = { path = "../dscr-graph" }
+dscr-mcp = { path = "../dscr-mcp" }
+dscr-policy = { path = "../dscr-policy" }
+dscr-store = { path = "../dscr-store" }
+dscr-supervisor = { path = "../dscr-supervisor" }
+futures.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tokio-util.workspace = true
+tower-http.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+ulid.workspace = true

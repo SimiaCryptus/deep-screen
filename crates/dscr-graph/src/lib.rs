@@ -1,0 +1,1435 @@
+use dscr_core::{
+    new_id, now_ms, ApprovalRequest, ApprovalStatus, AttachContinuationRequest, DependencyEdge,
+    DependencySpec, DscrError, DscrResult, EdgeCondition, EnvironmentSnapshot, Execution,
+    ExecutionState, JoinMode, Operation, OperationSpec, OperationState, PolicyDecision,
+    PolicyEffect, PollEventsRequest, PollEventsResponse, Principal, SubmitOperationRequest,
+};
+use dscr_policy::{PolicyEngine, PolicyRule};
+use dscr_store::{map_edge, Store};
+use dscr_supervisor::{ExecutionOutcome, Supervisor};
+use rusqlite::{params, OptionalExtension};
+use serde_json::json;
+use std::collections::{BTreeMap, HashSet};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+pub struct Engine {
+    pub store: Arc<Store>,
+    pub policy: Arc<PolicyEngine>,
+    pub supervisor: Arc<Supervisor>,
+    /// Real (unredacted) env overrides kept only in memory for pending/running ops.
+    pending_real_envs: Mutex<std::collections::HashMap<String, BTreeMap<String, String>>>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct SubmitResult {
+    pub operation: Operation,
+    pub decision: PolicyDecision,
+    pub approval: Option<ApprovalRequest>,
+    pub created_op_ids: Vec<String>,
+}
+
+impl Engine {
+    pub fn new(store: Arc<Store>, policy: Arc<PolicyEngine>) -> Arc<Self> {
+        let supervisor = Arc::new(Supervisor::new(store.clone()));
+        let _ = supervisor.reconcile_on_startup();
+        Arc::new(Self {
+            store,
+            policy,
+            supervisor,
+            pending_real_envs: Mutex::new(std::collections::HashMap::new()),
+        })
+    }
+
+    pub fn inspect_environment(
+        &self,
+        principal: &Principal,
+        workspace: &str,
+        include_external: bool,
+    ) -> DscrResult<EnvironmentSnapshot> {
+        let latest_event_seq = self.store.latest_event_seq()?;
+        let active_pairs = self.store.list_active_executions(Some(workspace))?;
+        // Pass ALL supervised pairs so other principals' supervised PIDs are never leaked into external_observed.
+        let (all_active_executions, external_observed) = self
+            .supervisor
+            .enrich_active_and_external(workspace, active_pairs, include_external);
+        let active_executions = if principal.is_human() {
+            all_active_executions
+        } else {
+            all_active_executions
+                .into_iter()
+                .filter(|v| principal.can_access(&v.operation.created_by))
+                .collect()
+        };
+
+        let (all_pending_ops, all_pending_edges) =
+            self.store.list_pending_ops_and_edges(workspace)?;
+        let (pending_operations, pending_edges) = if principal.is_human() {
+            (all_pending_ops, all_pending_edges)
+        } else {
+            let owned_ops: Vec<Operation> = all_pending_ops
+                .into_iter()
+                .filter(|op| principal.can_access(&op.created_by))
+                .collect();
+            let owned_ids: HashSet<&str> = owned_ops.iter().map(|o| o.id.as_str()).collect();
+            let owned_edges = all_pending_edges
+                .into_iter()
+                .filter(|e| {
+                    owned_ids.contains(e.from_op_id.as_str())
+                        && owned_ids.contains(e.to_op_id.as_str())
+                })
+                .collect();
+            (owned_ops, owned_edges)
+        };
+
+        let pending_approvals = self
+            .store
+            .list_approvals(true)?
+            .into_iter()
+            .filter(|a| {
+                principal.can_access(&a.requested_by)
+                    && self
+                        .store
+                        .get_operation(&a.op_id)
+                        .is_ok_and(|o| o.workspace == workspace)
+            })
+            .collect();
+
+        let recent_failures = self
+            .store
+            .list_recent_execution_summaries(workspace, true, 50)?
+            .into_iter()
+            .filter(|s| principal.can_access(&s.created_by))
+            .take(15)
+            .collect();
+        let recent_completed = self
+            .store
+            .list_recent_execution_summaries(workspace, false, 50)?
+            .into_iter()
+            .filter(|s| principal.can_access(&s.created_by))
+            .take(15)
+            .collect();
+
+        Ok(EnvironmentSnapshot {
+            workspace: workspace.to_string(),
+            captured_at_ms: now_ms(),
+            latest_event_seq,
+            active_executions,
+            pending_operations,
+            pending_edges,
+            pending_approvals,
+            recent_failures,
+            recent_completed,
+            external_observed,
+        })
+    }
+
+    pub fn get_operation_for_principal(
+        &self,
+        principal: &Principal,
+        op_id: &str,
+    ) -> DscrResult<Operation> {
+        let op = self.store.get_operation(op_id)?;
+        if !principal.can_access(&op.created_by) {
+            return Err(DscrError::PolicyDenied(format!(
+                "principal '{}' cannot access operation owned by '{}'",
+                principal.id, op.created_by
+            )));
+        }
+        Ok(op)
+    }
+
+    pub fn get_execution_for_principal(
+        &self,
+        principal: &Principal,
+        exec_id: &str,
+    ) -> DscrResult<(Execution, Operation)> {
+        let exec = self.store.get_execution(exec_id)?;
+        let op = self.store.get_operation(&exec.op_id)?;
+        if !principal.can_access(&op.created_by) {
+            return Err(DscrError::PolicyDenied(format!(
+                "principal '{}' cannot access execution owned by '{}'",
+                principal.id, op.created_by
+            )));
+        }
+        Ok((exec, op))
+    }
+
+    pub fn get_graph_for_principal(
+        &self,
+        principal: &Principal,
+        graph_id: &str,
+    ) -> DscrResult<dscr_core::GraphSnapshot> {
+        let graph = self.store.get_graph(graph_id)?;
+        if principal.is_human() {
+            return Ok(graph);
+        }
+        let operations: Vec<Operation> = graph
+            .operations
+            .into_iter()
+            .filter(|op| principal.can_access(&op.created_by))
+            .collect();
+        if operations.is_empty() {
+            return Err(DscrError::PolicyDenied(format!(
+                "principal '{}' does not have access to graph '{graph_id}'",
+                principal.id
+            )));
+        }
+        let owned_ids: HashSet<&str> = operations.iter().map(|o| o.id.as_str()).collect();
+        let edges = graph
+            .edges
+            .into_iter()
+            .filter(|e| {
+                owned_ids.contains(e.from_op_id.as_str()) && owned_ids.contains(e.to_op_id.as_str())
+            })
+            .collect();
+        let executions = graph
+            .executions
+            .into_iter()
+            .filter(|ex| owned_ids.contains(ex.op_id.as_str()))
+            .collect();
+        Ok(dscr_core::GraphSnapshot {
+            graph_id: graph.graph_id,
+            operations,
+            edges,
+            executions,
+        })
+    }
+
+    pub fn can_access_event(&self, principal: &Principal, ev: &dscr_core::Event) -> bool {
+        if principal.is_human() {
+            return true;
+        }
+        if let Some(ref op_id) = ev.op_id {
+            return self
+                .store
+                .get_operation(op_id)
+                .is_ok_and(|op| principal.can_access(&op.created_by));
+        }
+        ev.actor == principal.id
+    }
+
+    pub fn submit_operation(
+        self: &Arc<Self>,
+        principal: &Principal,
+        req: SubmitOperationRequest,
+    ) -> DscrResult<SubmitResult> {
+        if req.command.is_empty() {
+            return Err(DscrError::InvalidInput("command cannot be empty".into()));
+        }
+        let default_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let cwd = req.cwd.clone().unwrap_or(default_cwd);
+        let workspace = req
+            .workspace
+            .clone()
+            .unwrap_or_else(|| cwd.to_string_lossy().into_owned());
+        let graph_id = req.graph_id.clone().unwrap_or_else(|| new_id("graph"));
+
+        let mut ready_to_dispatch: Vec<String> = Vec::new();
+        let mut created_ids: Vec<String> = Vec::new();
+
+        let (root_op, root_decision, root_approval) = self.store.with_tx(|tx, emitted| {
+            self.insert_operation_tree_tx(
+                tx,
+                emitted,
+                principal,
+                &workspace,
+                &graph_id,
+                &req,
+                &mut ready_to_dispatch,
+                &mut created_ids,
+            )
+        })?;
+
+        for op_id in ready_to_dispatch {
+            self.dispatch_ready_operation(&op_id)?;
+        }
+
+        Ok(SubmitResult {
+            operation: root_op,
+            decision: root_decision,
+            approval: root_approval,
+            created_op_ids: created_ids,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_operation_tree_tx(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        emitted: &mut Vec<dscr_core::Event>,
+        principal: &Principal,
+        workspace: &str,
+        graph_id: &str,
+        req: &SubmitOperationRequest,
+        ready_to_dispatch: &mut Vec<String>,
+        created_ids: &mut Vec<String>,
+    ) -> DscrResult<(Operation, PolicyDecision, Option<ApprovalRequest>)> {
+        let op_id = new_id("op");
+        let ts = now_ms();
+        let cwd = req.cwd.clone().unwrap_or_else(|| PathBuf::from(workspace));
+        let redacted_env = self.policy.redact_env_map(&req.env_overrides);
+        if !req.env_overrides.is_empty() {
+            self.pending_real_envs
+                .lock()
+                .unwrap()
+                .insert(op_id.clone(), req.env_overrides.clone());
+        }
+
+        let spec = OperationSpec {
+            command: req.command.clone(),
+            cwd,
+            env_overrides: redacted_env,
+            interactive: req.interactive,
+            timeout_ms: req.timeout_ms,
+            max_retries: req.max_retries,
+            pty_size: req.pty_size,
+        };
+
+        let decision =
+            self.policy
+                .evaluate_execute(principal, workspace, &spec.command, spec.interactive);
+
+        let initial_state = if decision.effect == PolicyEffect::Deny {
+            OperationState::Denied
+        } else {
+            OperationState::Pending
+        };
+
+        let intent_json = serde_json::to_string(&req.intent).unwrap_or_else(|_| "{}".into());
+        let spec_json = serde_json::to_string(&spec).unwrap_or_else(|_| "{}".into());
+
+        tx.execute(
+            "INSERT INTO operations (id, graph_id, workspace, created_by, intent_json, spec_json, join_mode, state, revision, created_at_ms, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, ?9)",
+            params![
+                op_id,
+                graph_id,
+                workspace,
+                principal.id,
+                intent_json,
+                spec_json,
+                req.join_mode.as_str(),
+                initial_state.as_str(),
+                ts
+            ],
+        )
+        .map_err(|e| DscrError::Storage(format!("insert operation: {e}")))?;
+
+        created_ids.push(op_id.clone());
+
+        Store::append_event_tx(
+            tx,
+            emitted,
+            workspace,
+            Some(graph_id),
+            Some(&op_id),
+            None,
+            &principal.id,
+            "operation.created",
+            json!({
+                "command": spec.command,
+                "intent": req.intent.summary,
+                "policy_effect": decision.effect,
+                "matched_rule": decision.matched_rule,
+            }),
+        )?;
+
+        if decision.effect == PolicyEffect::Deny {
+            Store::append_event_tx(
+                tx,
+                emitted,
+                workspace,
+                Some(graph_id),
+                Some(&op_id),
+                None,
+                &principal.id,
+                "operation.denied",
+                json!({
+                    "matched_rule": decision.matched_rule,
+                    "reason": decision.reason,
+                }),
+            )?;
+            let op = Store::get_operation_conn(tx, &op_id)?;
+            return Ok((op, decision, None));
+        }
+
+        // Insert dependency edges with cycle check
+        for dep in &req.depends_on {
+            // Verify upstream exists and caller has access to it
+            let upstream = Store::get_operation_conn(tx, &dep.from_op_id)?;
+            if !principal.can_access(&upstream.created_by) {
+                return Err(DscrError::PolicyDenied(format!(
+                    "principal '{}' cannot depend on operation owned by '{}'",
+                    principal.id, upstream.created_by
+                )));
+            }
+            if would_create_cycle_tx(tx, &dep.from_op_id, &op_id)? {
+                return Err(DscrError::CycleDetected(format!(
+                    "{} -> {}",
+                    dep.from_op_id, op_id
+                )));
+            }
+            let edge_id = new_id("edge");
+            tx.execute(
+                "INSERT INTO dependency_edges (id, from_op_id, to_op_id, condition, created_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    edge_id,
+                    dep.from_op_id,
+                    op_id,
+                    dep.condition.as_db_str(),
+                    ts
+                ],
+            )
+            .map_err(|e| DscrError::Storage(format!("insert edge: {e}")))?;
+            Store::append_event_tx(
+                tx,
+                emitted,
+                workspace,
+                Some(graph_id),
+                Some(&op_id),
+                None,
+                &principal.id,
+                "dependency.added",
+                json!({
+                    "edge_id": edge_id,
+                    "from_op_id": dep.from_op_id,
+                    "to_op_id": op_id,
+                    "condition": dep.condition.as_db_str(),
+                }),
+            )?;
+        }
+
+        // Evaluate eligibility immediately (handles root ops AND post-completion attachments)
+        let approval = self.evaluate_op_eligibility_tx(
+            tx,
+            emitted,
+            &op_id,
+            principal,
+            Some(&decision),
+            req.reject_if_impossible,
+            ready_to_dispatch,
+        )?;
+
+        // Inline continuations
+        if let Some(ref on_ok) = req.on_success {
+            let mut child_req = (**on_ok).clone();
+            child_req.depends_on.push(DependencySpec {
+                from_op_id: op_id.clone(),
+                condition: EdgeCondition::OnSuccess,
+            });
+            self.insert_operation_tree_tx(
+                tx,
+                emitted,
+                principal,
+                workspace,
+                graph_id,
+                &child_req,
+                ready_to_dispatch,
+                created_ids,
+            )?;
+        }
+        if let Some(ref on_fail) = req.on_failure {
+            let mut child_req = (**on_fail).clone();
+            child_req.depends_on.push(DependencySpec {
+                from_op_id: op_id.clone(),
+                condition: EdgeCondition::OnFailure,
+            });
+            self.insert_operation_tree_tx(
+                tx,
+                emitted,
+                principal,
+                workspace,
+                graph_id,
+                &child_req,
+                ready_to_dispatch,
+                created_ids,
+            )?;
+        }
+
+        let op = Store::get_operation_conn(tx, &op_id)?;
+        Ok((op, decision, approval))
+    }
+
+    /// Dynamically attach a continuation operation to an existing operation (even if already settled).
+    pub fn attach_continuation(
+        self: &Arc<Self>,
+        principal: &Principal,
+        from_op_id: &str,
+        req: AttachContinuationRequest,
+    ) -> DscrResult<SubmitResult> {
+        let mut ready_to_dispatch = Vec::new();
+        let mut created_ids = Vec::new();
+
+        let (op, decision, approval) = self.store.with_tx(|tx, emitted| {
+            let upstream = Store::get_operation_conn(tx, from_op_id)?;
+            if !principal.can_access(&upstream.created_by) {
+                return Err(DscrError::PolicyDenied(format!(
+                    "principal '{}' cannot attach continuation to operation owned by '{}'",
+                    principal.id, upstream.created_by
+                )));
+            }
+            if let Some(exp) = req.expected_revision {
+                if upstream.revision != exp {
+                    return Err(DscrError::Conflict(format!(
+                        "revision mismatch: expected {exp}, actual {}",
+                        upstream.revision
+                    )));
+                }
+            }
+            let mut child_req = req.operation.clone();
+            child_req.reject_if_impossible = req.reject_if_impossible;
+            child_req.depends_on.push(DependencySpec {
+                from_op_id: from_op_id.to_string(),
+                condition: req.condition.clone(),
+            });
+            self.insert_operation_tree_tx(
+                tx,
+                emitted,
+                principal,
+                &upstream.workspace,
+                &upstream.graph_id,
+                &child_req,
+                &mut ready_to_dispatch,
+                &mut created_ids,
+            )
+        })?;
+
+        for id in ready_to_dispatch {
+            self.dispatch_ready_operation(&id)?;
+        }
+
+        Ok(SubmitResult {
+            operation: op,
+            decision,
+            approval,
+            created_op_ids: created_ids,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_op_eligibility_tx(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        emitted: &mut Vec<dscr_core::Event>,
+        op_id: &str,
+        actor: &Principal,
+        known_decision: Option<&PolicyDecision>,
+        reject_if_impossible: bool,
+        ready_to_dispatch: &mut Vec<String>,
+    ) -> DscrResult<Option<ApprovalRequest>> {
+        let op = Store::get_operation_conn(tx, op_id)?;
+        if op.state != OperationState::Pending {
+            return Ok(None);
+        }
+
+        let mut stmt = tx
+            .prepare(
+                "SELECT id, from_op_id, to_op_id, condition, created_at_ms
+                 FROM dependency_edges WHERE to_op_id = ?1",
+            )
+            .map_err(|e| DscrError::Storage(e.to_string()))?;
+        let edges: Vec<DependencyEdge> = stmt
+            .query_map(params![op_id], map_edge)
+            .map_err(|e| DscrError::Storage(e.to_string()))?
+            .collect::<Result<_, _>>()
+            .map_err(|e| DscrError::Storage(e.to_string()))?;
+
+        let (eligible, impossible) = if edges.is_empty() {
+            (true, false)
+        } else {
+            let mut any_sat = false;
+            let mut all_sat = true;
+            let mut any_impossible = false;
+            let mut all_impossible = true;
+
+            for edge in &edges {
+                let up = Store::get_operation_conn(tx, &edge.from_op_id)?;
+                let last_exit: Option<i32> = tx
+                    .query_row(
+                        "SELECT exit_code FROM executions WHERE op_id = ?1 ORDER BY attempt DESC LIMIT 1",
+                        params![edge.from_op_id],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| DscrError::Storage(e.to_string()))?
+                    .flatten();
+
+                match edge.condition.evaluate(up.state, last_exit) {
+                    Some(true) => {
+                        any_sat = true;
+                        all_impossible = false;
+                    }
+                    Some(false) => {
+                        all_sat = false;
+                        any_impossible = true;
+                    }
+                    None => {
+                        all_sat = false;
+                        all_impossible = false;
+                    }
+                }
+            }
+
+            match op.join_mode {
+                JoinMode::All => (all_sat, any_impossible),
+                JoinMode::Any => (any_sat, all_impossible),
+            }
+        };
+
+        if impossible {
+            if reject_if_impossible {
+                return Err(DscrError::Conflict(
+                    "dependency condition is already unsatisfiable".into(),
+                ));
+            }
+            let ts = now_ms();
+            tx.execute(
+                "UPDATE operations SET state = 'cancelled', revision = revision + 1, updated_at_ms = ?1 WHERE id = ?2",
+                params![ts, op_id],
+            )
+            .map_err(|e| DscrError::Storage(e.to_string()))?;
+            Store::append_event_tx(
+                tx,
+                emitted,
+                &op.workspace,
+                Some(&op.graph_id),
+                Some(op_id),
+                None,
+                &actor.id,
+                "operation.cancelled",
+                json!({ "reason": "upstream_condition_impossible" }),
+            )?;
+            // Cascade downstream
+            self.cascade_downstream_tx(tx, emitted, op_id, actor, ready_to_dispatch)?;
+            return Ok(None);
+        }
+
+        if !eligible {
+            return Ok(None);
+        }
+
+        // Eligible! Evaluate policy
+        let computed;
+        let decision = match known_decision {
+            Some(d) => d,
+            None => {
+                let creator_principal = principal_from_id(&op.created_by);
+                computed = self.policy.evaluate_execute(
+                    &creator_principal,
+                    &op.workspace,
+                    &op.spec.command,
+                    op.spec.interactive,
+                );
+                &computed
+            }
+        };
+
+        let ts = now_ms();
+        match decision.effect {
+            PolicyEffect::Deny => {
+                tx.execute(
+                    "UPDATE operations SET state = 'denied', revision = revision + 1, updated_at_ms = ?1 WHERE id = ?2",
+                    params![ts, op_id],
+                )
+                .map_err(|e| DscrError::Storage(e.to_string()))?;
+                Store::append_event_tx(
+                    tx,
+                    emitted,
+                    &op.workspace,
+                    Some(&op.graph_id),
+                    Some(op_id),
+                    None,
+                    &actor.id,
+                    "operation.denied",
+                    json!({ "matched_rule": decision.matched_rule, "reason": decision.reason }),
+                )?;
+                self.cascade_downstream_tx(tx, emitted, op_id, actor, ready_to_dispatch)?;
+                Ok(None)
+            }
+            PolicyEffect::Ask => {
+                tx.execute(
+                    "UPDATE operations SET state = 'awaiting_approval', revision = revision + 1, updated_at_ms = ?1 WHERE id = ?2",
+                    params![ts, op_id],
+                )
+                .map_err(|e| DscrError::Storage(e.to_string()))?;
+                let apr_id = new_id("apr");
+                tx.execute(
+                    "INSERT INTO approvals (id, op_id, action, requested_by, matched_rule, reason, status, created_at_ms)
+                     VALUES (?1, ?2, 'execute', ?3, ?4, ?5, 'pending', ?6)",
+                    params![
+                        apr_id,
+                        op_id,
+                        op.created_by,
+                        decision.matched_rule,
+                        decision.reason,
+                        ts
+                    ],
+                )
+                .map_err(|e| DscrError::Storage(e.to_string()))?;
+                let apr = ApprovalRequest {
+                    id: apr_id.clone(),
+                    op_id: op_id.to_string(),
+                    action: "execute".into(),
+                    requested_by: op.created_by.clone(),
+                    matched_rule: decision.matched_rule.clone(),
+                    reason: decision.reason.clone(),
+                    status: ApprovalStatus::Pending,
+                    decided_by: None,
+                    decided_at_ms: None,
+                    note: None,
+                    created_at_ms: ts,
+                };
+                Store::append_event_tx(
+                    tx,
+                    emitted,
+                    &op.workspace,
+                    Some(&op.graph_id),
+                    Some(op_id),
+                    None,
+                    &op.created_by,
+                    "operation.awaiting_approval",
+                    json!({
+                        "approval_id": apr_id,
+                        "matched_rule": decision.matched_rule,
+                        "reason": decision.reason,
+                        "command": op.spec.command,
+                    }),
+                )?;
+                Ok(Some(apr))
+            }
+            PolicyEffect::Allow => {
+                tx.execute(
+                    "UPDATE operations SET state = 'ready', revision = revision + 1, updated_at_ms = ?1 WHERE id = ?2",
+                    params![ts, op_id],
+                )
+                .map_err(|e| DscrError::Storage(e.to_string()))?;
+                Store::append_event_tx(
+                    tx,
+                    emitted,
+                    &op.workspace,
+                    Some(&op.graph_id),
+                    Some(op_id),
+                    None,
+                    &actor.id,
+                    "operation.ready",
+                    json!({ "command": op.spec.command }),
+                )?;
+                ready_to_dispatch.push(op_id.to_string());
+                Ok(None)
+            }
+        }
+    }
+
+    fn cascade_downstream_tx(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        emitted: &mut Vec<dscr_core::Event>,
+        settled_op_id: &str,
+        actor: &Principal,
+        ready_to_dispatch: &mut Vec<String>,
+    ) -> DscrResult<()> {
+        let mut stmt = tx
+            .prepare("SELECT DISTINCT to_op_id FROM dependency_edges WHERE from_op_id = ?1")
+            .map_err(|e| DscrError::Storage(e.to_string()))?;
+        let downstream: Vec<String> = stmt
+            .query_map(params![settled_op_id], |r| r.get(0))
+            .map_err(|e| DscrError::Storage(e.to_string()))?
+            .collect::<Result<_, _>>()
+            .map_err(|e| DscrError::Storage(e.to_string()))?;
+        for child_id in downstream {
+            let _ = self.evaluate_op_eligibility_tx(
+                tx,
+                emitted,
+                &child_id,
+                actor,
+                None,
+                false,
+                ready_to_dispatch,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn dispatch_ready_operation(self: &Arc<Self>, op_id: &str) -> DscrResult<Execution> {
+        let (op, exec_id, attempt) = self.store.with_tx(|tx, emitted| {
+            let op = Store::get_operation_conn(tx, op_id)?;
+            if op.state != OperationState::Ready {
+                return Err(DscrError::Conflict(format!(
+                    "operation {op_id} is {}, not ready",
+                    op.state
+                )));
+            }
+            let prev_attempts: u32 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM executions WHERE op_id = ?1",
+                    params![op_id],
+                    |r| r.get::<_, i64>(0),
+                )
+                .map_err(|e| DscrError::Storage(e.to_string()))? as u32;
+            let attempt = prev_attempts + 1;
+            let exec_id = new_id("exec");
+            let ts = now_ms();
+            tx.execute(
+                "UPDATE operations SET state = 'running', revision = revision + 1, updated_at_ms = ?1 WHERE id = ?2",
+                params![ts, op_id],
+            )
+            .map_err(|e| DscrError::Storage(e.to_string()))?;
+            tx.execute(
+                "INSERT INTO executions (id, op_id, attempt, state, started_at_ms)
+                 VALUES (?1, ?2, ?3, 'starting', ?4)",
+                params![exec_id, op_id, attempt as i64, ts],
+            )
+            .map_err(|e| DscrError::Storage(e.to_string()))?;
+            let _ = emitted;
+            Ok((op, exec_id, attempt))
+        })?;
+
+        let real_env = self
+            .pending_real_envs
+            .lock()
+            .unwrap()
+            .get(op_id)
+            .cloned()
+            .unwrap_or_default();
+
+        let engine_weak = Arc::downgrade(self);
+        let spawn_res = self.supervisor.spawn_execution(
+            op.clone(),
+            exec_id.clone(),
+            real_env,
+            move |outcome| {
+                if let Some(eng) = engine_weak.upgrade() {
+                    let _ = eng.handle_execution_outcome(outcome);
+                }
+            },
+        );
+
+        match spawn_res {
+            Ok((pid, pgid, start_time)) => {
+                self.store.with_tx(|tx, emitted| {
+                    tx.execute(
+                        "UPDATE executions SET pid = ?1, pgid = ?2, proc_start_time = ?3, state = 'running' WHERE id = ?4",
+                        params![pid as i64, pgid as i64, start_time.map(|v| v as i64), exec_id],
+                    )
+                    .map_err(|e| DscrError::Storage(e.to_string()))?;
+                    Store::append_event_tx(
+                        tx,
+                        emitted,
+                        &op.workspace,
+                        Some(&op.graph_id),
+                        Some(&op.id),
+                        Some(&exec_id),
+                        &op.created_by,
+                        "execution.started",
+                        json!({
+                            "attempt": attempt,
+                            "pid": pid,
+                            "pgid": pgid,
+                            "command": op.spec.command,
+                            "interactive": op.spec.interactive,
+                        }),
+                    )?;
+                    Ok(())
+                })?;
+                self.store.get_execution(&exec_id)
+            }
+            Err(e) => {
+                let _ = self.handle_execution_outcome(ExecutionOutcome {
+                    exec_id: exec_id.clone(),
+                    op_id: op.id.clone(),
+                    state: ExecutionState::Failed,
+                    exit_code: Some(-1),
+                    exit_signal: Some(e.to_string()),
+                });
+                Err(e)
+            }
+        }
+    }
+
+    fn handle_execution_outcome(self: &Arc<Self>, outcome: ExecutionOutcome) -> DscrResult<()> {
+        let mut ready_to_dispatch = Vec::new();
+        let sys_principal = Principal::system();
+
+        self.store.with_tx(|tx, emitted| {
+            let ts = now_ms();
+            let op = Store::get_operation_conn(tx, &outcome.op_id)?;
+            let exec = Store::get_execution_conn(tx, &outcome.exec_id)?;
+
+            tx.execute(
+                "UPDATE executions SET state = ?1, exit_code = ?2, exit_signal = ?3, ended_at_ms = ?4 WHERE id = ?5",
+                params![
+                    outcome.state.as_str(),
+                    outcome.exit_code,
+                    outcome.exit_signal,
+                    ts,
+                    outcome.exec_id
+                ],
+            )
+            .map_err(|e| DscrError::Storage(e.to_string()))?;
+
+            let ev_kind = match outcome.state {
+                ExecutionState::Succeeded => "execution.succeeded",
+                ExecutionState::TimedOut => "execution.timed_out",
+                ExecutionState::Killed => "execution.cancelled",
+                _ => "execution.failed",
+            };
+            Store::append_event_tx(
+                tx,
+                emitted,
+                &op.workspace,
+                Some(&op.graph_id),
+                Some(&op.id),
+                Some(&outcome.exec_id),
+                &sys_principal.id,
+                ev_kind,
+                json!({
+                    "attempt": exec.attempt,
+                    "exit_code": outcome.exit_code,
+                    "exit_signal": outcome.exit_signal,
+                    "state": outcome.state.as_str(),
+                }),
+            )?;
+
+            // If operation was already cancelled externally, preserve Cancelled state
+            if op.state == OperationState::Cancelled {
+                self.cascade_downstream_tx(tx, emitted, &op.id, &sys_principal, &mut ready_to_dispatch)?;
+                return Ok(());
+            }
+
+            let should_retry = outcome.state != ExecutionState::Succeeded
+                && outcome.state != ExecutionState::Killed
+                && exec.attempt <= op.spec.max_retries;
+
+            if should_retry {
+                tx.execute(
+                    "UPDATE operations SET state = 'ready', revision = revision + 1, updated_at_ms = ?1 WHERE id = ?2",
+                    params![ts, op.id],
+                )
+                .map_err(|e| DscrError::Storage(e.to_string()))?;
+                ready_to_dispatch.push(op.id.clone());
+                return Ok(());
+            }
+
+            let new_op_state = match outcome.state {
+                ExecutionState::Succeeded => OperationState::Succeeded,
+                ExecutionState::Killed => OperationState::Cancelled,
+                _ => OperationState::Failed,
+            };
+            tx.execute(
+                "UPDATE operations SET state = ?1, revision = revision + 1, updated_at_ms = ?2 WHERE id = ?3",
+                params![new_op_state.as_str(), ts, op.id],
+            )
+            .map_err(|e| DscrError::Storage(e.to_string()))?;
+
+            self.cascade_downstream_tx(tx, emitted, &op.id, &sys_principal, &mut ready_to_dispatch)?;
+            Ok(())
+        })?;
+
+        for id in ready_to_dispatch {
+            let _ = self.dispatch_ready_operation(&id);
+        }
+        Ok(())
+    }
+
+    pub fn decide_approval(
+        self: &Arc<Self>,
+        principal: &Principal,
+        approval_id: &str,
+        approve: bool,
+        note: Option<String>,
+        save_rule: bool,
+    ) -> DscrResult<ApprovalRequest> {
+        if !principal.is_human() && !principal.has_scope("approve") {
+            return Err(DscrError::Unauthorized(
+                "only human or approve-scoped principals may decide approvals".into(),
+            ));
+        }
+        let mut ready_to_dispatch = Vec::new();
+        let (updated, op) = self.store.with_tx(|tx, emitted| {
+            let apr = tx
+                .query_row(
+                    "SELECT id, op_id, action, requested_by, matched_rule, reason, status, decided_by, decided_at_ms, note, created_at_ms
+                     FROM approvals WHERE id = ?1",
+                    params![approval_id],
+                    dscr_store::map_approval,
+                )
+                .optional()
+                .map_err(|e| DscrError::Storage(e.to_string()))?
+                .ok_or_else(|| DscrError::NotFound(format!("approval {approval_id}")))?;
+
+            if apr.status != ApprovalStatus::Pending {
+                return Err(DscrError::Conflict(format!(
+                    "approval {approval_id} is already {}",
+                    apr.status.as_str()
+                )));
+            }
+            let op = Store::get_operation_conn(tx, &apr.op_id)?;
+            let ts = now_ms();
+            let new_status = if approve {
+                ApprovalStatus::Approved
+            } else {
+                ApprovalStatus::Rejected
+            };
+            tx.execute(
+                "UPDATE approvals SET status = ?1, decided_by = ?2, decided_at_ms = ?3, note = ?4 WHERE id = ?5",
+                params![new_status.as_str(), principal.id, ts, note, approval_id],
+            )
+            .map_err(|e| DscrError::Storage(e.to_string()))?;
+
+            if approve {
+                tx.execute(
+                    "UPDATE operations SET state = 'ready', revision = revision + 1, updated_at_ms = ?1 WHERE id = ?2",
+                    params![ts, op.id],
+                )
+                .map_err(|e| DscrError::Storage(e.to_string()))?;
+                Store::append_event_tx(
+                    tx,
+                    emitted,
+                    &op.workspace,
+                    Some(&op.graph_id),
+                    Some(&op.id),
+                    None,
+                    &principal.id,
+                    "operation.approved",
+                    json!({ "approval_id": approval_id, "note": note }),
+                )?;
+                ready_to_dispatch.push(op.id.clone());
+            } else {
+                tx.execute(
+                    "UPDATE operations SET state = 'denied', revision = revision + 1, updated_at_ms = ?1 WHERE id = ?2",
+                    params![ts, op.id],
+                )
+                .map_err(|e| DscrError::Storage(e.to_string()))?;
+                Store::append_event_tx(
+                    tx,
+                    emitted,
+                    &op.workspace,
+                    Some(&op.graph_id),
+                    Some(&op.id),
+                    None,
+                    &principal.id,
+                    "operation.denied",
+                    json!({ "approval_id": approval_id, "note": note }),
+                )?;
+                self.cascade_downstream_tx(tx, emitted, &op.id, principal, &mut ready_to_dispatch)?;
+            }
+
+            let updated = ApprovalRequest {
+                status: new_status,
+                decided_by: Some(principal.id.clone()),
+                decided_at_ms: Some(ts),
+                note: note.clone(),
+                ..apr
+            };
+            Ok((updated, op))
+        })?;
+
+        if approve && save_rule && !op.spec.command.is_empty() {
+            let prefix_len = op.spec.command.len().min(2);
+            let _ = self.policy.add_rule(
+                PolicyRule {
+                    id: format!("approved-{}", &updated.id[4..12.min(updated.id.len())]),
+                    effect: PolicyEffect::Allow,
+                    principals: vec![op.created_by.clone()],
+                    workspaces: vec![op.workspace.clone()],
+                    command_prefix: vec![op.spec.command[..prefix_len].to_vec()],
+                    command_regex: None,
+                    interactive: None,
+                    reason: Some(format!(
+                        "Promoted from approval {} by {} for {}",
+                        updated.id, principal.id, op.created_by
+                    )),
+                },
+                true,
+            );
+        }
+
+        for id in ready_to_dispatch {
+            let _ = self.dispatch_ready_operation(&id);
+        }
+        Ok(updated)
+    }
+
+    pub fn cancel_operation(
+        self: &Arc<Self>,
+        principal: &Principal,
+        op_id: &str,
+    ) -> DscrResult<Operation> {
+        let op = self.store.get_operation(op_id)?;
+        if !principal.can_access(&op.created_by) {
+            return Err(DscrError::PolicyDenied(format!(
+                "principal '{}' cannot cancel operation owned by '{}'",
+                principal.id, op.created_by
+            )));
+        }
+        let sig_dec = self.policy.evaluate_signal(principal, &op.created_by);
+        if sig_dec.effect == PolicyEffect::Deny
+            || (!principal.is_human() && sig_dec.effect == PolicyEffect::Ask)
+        {
+            return Err(DscrError::PolicyDenied(sig_dec.reason));
+        }
+
+        // Kill active execution if running
+        let execs = self.store.list_executions_for_op(op_id)?;
+        for ex in execs.iter().filter(|e| e.state.is_active()) {
+            let _ = self.supervisor.signal_execution(ex, "SIGTERM");
+        }
+
+        let mut ready_to_dispatch = Vec::new();
+        self.store.with_tx(|tx, emitted| {
+            let ts = now_ms();
+            tx.execute(
+                "UPDATE operations SET state = 'cancelled', revision = revision + 1, updated_at_ms = ?1 WHERE id = ?2",
+                params![ts, op_id],
+            )
+            .map_err(|e| DscrError::Storage(e.to_string()))?;
+            Store::append_event_tx(
+                tx,
+                emitted,
+                &op.workspace,
+                Some(&op.graph_id),
+                Some(op_id),
+                None,
+                &principal.id,
+                "operation.cancelled",
+                json!({ "cancelled_by": principal.id }),
+            )?;
+            self.cascade_downstream_tx(tx, emitted, op_id, principal, &mut ready_to_dispatch)?;
+            Ok(())
+        })?;
+
+        for id in ready_to_dispatch {
+            let _ = self.dispatch_ready_operation(&id);
+        }
+        self.store.get_operation(op_id)
+    }
+
+    pub fn retry_operation(
+        self: &Arc<Self>,
+        principal: &Principal,
+        op_id: &str,
+    ) -> DscrResult<Execution> {
+        let op = self.store.get_operation(op_id)?;
+        if !principal.can_access(&op.created_by) {
+            return Err(DscrError::PolicyDenied(format!(
+                "principal '{}' cannot retry operation owned by '{}'",
+                principal.id, op.created_by
+            )));
+        }
+        let dec = self.policy.evaluate_execute(
+            principal,
+            &op.workspace,
+            &op.spec.command,
+            op.spec.interactive,
+        );
+        if dec.effect == PolicyEffect::Deny
+            || (!principal.is_human() && dec.effect != PolicyEffect::Allow)
+        {
+            return Err(DscrError::PolicyDenied(dec.reason));
+        }
+        self.store.with_tx(|tx, emitted| {
+            let ts = now_ms();
+            tx.execute(
+                "UPDATE operations SET state = 'ready', revision = revision + 1, updated_at_ms = ?1 WHERE id = ?2",
+                params![ts, op_id],
+            )
+            .map_err(|e| DscrError::Storage(e.to_string()))?;
+            Store::append_event_tx(
+                tx,
+                emitted,
+                &op.workspace,
+                Some(&op.graph_id),
+                Some(op_id),
+                None,
+                &principal.id,
+                "operation.retried",
+                json!({ "retried_by": principal.id }),
+            )?;
+            Ok(())
+        })?;
+        self.dispatch_ready_operation(op_id)
+    }
+
+    pub fn signal_execution(
+        &self,
+        principal: &Principal,
+        exec_id: &str,
+        signal: &str,
+    ) -> DscrResult<()> {
+        let exec = self.store.get_execution(exec_id)?;
+        let op = self.store.get_operation(&exec.op_id)?;
+        if !principal.can_access(&op.created_by) {
+            return Err(DscrError::PolicyDenied(format!(
+                "principal '{}' cannot signal execution owned by '{}'",
+                principal.id, op.created_by
+            )));
+        }
+        let dec = self.policy.evaluate_signal(principal, &op.created_by);
+        if dec.effect != PolicyEffect::Allow {
+            return Err(DscrError::PolicyDenied(dec.reason));
+        }
+        self.supervisor.signal_execution(&exec, signal)?;
+        let _ = self.store.emit_event(
+            &op.workspace,
+            Some(&op.graph_id),
+            Some(&op.id),
+            Some(exec_id),
+            &principal.id,
+            "execution.signalled",
+            json!({ "signal": signal }),
+        );
+        Ok(())
+    }
+
+    pub async fn poll_events(
+        &self,
+        principal: &Principal,
+        req: PollEventsRequest,
+    ) -> DscrResult<PollEventsResponse> {
+        if let Some(ref op_id) = req.op_id {
+            let _ = self.get_operation_for_principal(principal, op_id)?;
+        }
+        let limit = req.limit.clamp(1, 1000);
+        let raw_immediate = self.store.query_events(
+            req.after_event,
+            req.workspace.as_deref(),
+            req.op_id.as_deref(),
+            limit,
+        )?;
+        let max_seen_seq = raw_immediate
+            .last()
+            .map(|e| e.seq)
+            .unwrap_or(req.after_event);
+        let immediate: Vec<_> = raw_immediate
+            .into_iter()
+            .filter(|ev| self.can_access_event(principal, ev))
+            .collect();
+        if !immediate.is_empty() || req.timeout_ms == 0 {
+            let next_cursor = immediate.last().map(|e| e.seq).unwrap_or(max_seen_seq);
+            return Ok(PollEventsResponse {
+                events: immediate,
+                next_cursor,
+                timed_out: false,
+            });
+        }
+
+        let mut rx = self.store.subscribe_events();
+        let deadline =
+            tokio::time::Instant::now() + Duration::from_millis(req.timeout_ms.min(60_000));
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Ok(PollEventsResponse {
+                    events: vec![],
+                    next_cursor: max_seen_seq,
+                    timed_out: true,
+                });
+            }
+            match tokio::time::timeout(remaining, rx.recv()).await {
+                Ok(Ok(ev)) => {
+                    let ws_ok = req.workspace.as_deref().is_none_or(|w| w == ev.workspace);
+                    let op_ok = req
+                        .op_id
+                        .as_deref()
+                        .is_none_or(|o| ev.op_id.as_deref() == Some(o));
+                    if ev.seq > req.after_event
+                        && ws_ok
+                        && op_ok
+                        && self.can_access_event(principal, &ev)
+                    {
+                        let events: Vec<_> = self
+                            .store
+                            .query_events(
+                                req.after_event,
+                                req.workspace.as_deref(),
+                                req.op_id.as_deref(),
+                                limit,
+                            )?
+                            .into_iter()
+                            .filter(|e| self.can_access_event(principal, e))
+                            .collect();
+                        let next_cursor = events.last().map(|e| e.seq).unwrap_or(ev.seq);
+                        return Ok(PollEventsResponse {
+                            events,
+                            next_cursor,
+                            timed_out: false,
+                        });
+                    }
+                }
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
+                    let events: Vec<_> = self
+                        .store
+                        .query_events(
+                            req.after_event,
+                            req.workspace.as_deref(),
+                            req.op_id.as_deref(),
+                            limit,
+                        )?
+                        .into_iter()
+                        .filter(|e| self.can_access_event(principal, e))
+                        .collect();
+                    if !events.is_empty() {
+                        let next_cursor = events.last().map(|e| e.seq).unwrap_or(req.after_event);
+                        return Ok(PollEventsResponse {
+                            events,
+                            next_cursor,
+                            timed_out: false,
+                        });
+                    }
+                }
+                _ => {
+                    return Ok(PollEventsResponse {
+                        events: vec![],
+                        next_cursor: max_seen_seq,
+                        timed_out: true,
+                    });
+                }
+            }
+        }
+    }
+}
+
+fn would_create_cycle_tx(
+    tx: &rusqlite::Transaction<'_>,
+    from_op_id: &str,
+    to_op_id: &str,
+) -> DscrResult<bool> {
+    if from_op_id == to_op_id {
+        return Ok(true);
+    }
+    let mut visited = HashSet::new();
+    let mut stack = vec![to_op_id.to_string()];
+    while let Some(curr) = stack.pop() {
+        if curr == from_op_id {
+            return Ok(true);
+        }
+        if !visited.insert(curr.clone()) {
+            continue;
+        }
+        let mut stmt = tx
+            .prepare("SELECT to_op_id FROM dependency_edges WHERE from_op_id = ?1")
+            .map_err(|e| DscrError::Storage(e.to_string()))?;
+        let nexts: Vec<String> = stmt
+            .query_map(params![curr], |r| r.get(0))
+            .map_err(|e| DscrError::Storage(e.to_string()))?
+            .collect::<Result<_, _>>()
+            .map_err(|e| DscrError::Storage(e.to_string()))?;
+        stack.extend(nexts);
+    }
+    Ok(false)
+}
+
+fn principal_from_id(id: &str) -> Principal {
+    if id.starts_with("human:") {
+        Principal::human(id)
+    } else if id.starts_with("system:") {
+        Principal::system()
+    } else {
+        let rest = id.strip_prefix("agent:").unwrap_or(id);
+        let mut parts = rest.splitn(2, ':');
+        let platform = parts.next().unwrap_or("unknown");
+        let session = parts.next().map(str::to_string);
+        Principal::agent(platform, session)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dscr_policy::PolicyConfig;
+
+    #[tokio::test]
+    async fn post_completion_continuation_evaluates_immediately() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path()).unwrap());
+        let policy = Arc::new(PolicyEngine::new(PolicyConfig::default(), None));
+        let engine = Engine::new(store.clone(), policy);
+        let human = Principal::human("tester");
+
+        // Submit a fast succeeding command
+        let res = engine
+            .submit_operation(
+                &human,
+                SubmitOperationRequest {
+                    command: vec!["echo".into(), "step1".into()],
+                    cwd: Some(dir.path().to_path_buf()),
+                    workspace: Some(dir.path().to_string_lossy().into_owned()),
+                    env_overrides: Default::default(),
+                    interactive: false,
+                    timeout_ms: Some(5000),
+                    max_retries: 0,
+                    pty_size: None,
+                    intent: dscr_core::Intent {
+                        summary: "Step 1".into(),
+                        ..Default::default()
+                    },
+                    graph_id: None,
+                    join_mode: JoinMode::All,
+                    depends_on: vec![],
+                    on_success: None,
+                    on_failure: None,
+                    reject_if_impossible: false,
+                },
+            )
+            .unwrap();
+
+        // Wait until step 1 finishes
+        for _ in 0..50 {
+            if store.get_operation(&res.operation.id).unwrap().state == OperationState::Succeeded {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(
+            store.get_operation(&res.operation.id).unwrap().state,
+            OperationState::Succeeded
+        );
+
+        // Attach continuation AFTER completion: should run immediately!
+        let cont = engine
+            .attach_continuation(
+                &human,
+                &res.operation.id,
+                AttachContinuationRequest {
+                    condition: EdgeCondition::OnSuccess,
+                    operation: SubmitOperationRequest {
+                        command: vec!["echo".into(), "step2".into()],
+                        cwd: Some(dir.path().to_path_buf()),
+                        workspace: Some(dir.path().to_string_lossy().into_owned()),
+                        env_overrides: Default::default(),
+                        interactive: false,
+                        timeout_ms: Some(5000),
+                        max_retries: 0,
+                        pty_size: None,
+                        intent: dscr_core::Intent {
+                            summary: "Step 2".into(),
+                            ..Default::default()
+                        },
+                        graph_id: None,
+                        join_mode: JoinMode::All,
+                        depends_on: vec![],
+                        on_success: None,
+                        on_failure: None,
+                        reject_if_impossible: false,
+                    },
+                    expected_revision: None,
+                    reject_if_impossible: false,
+                },
+            )
+            .unwrap();
+
+        for _ in 0..50 {
+            if store.get_operation(&cont.operation.id).unwrap().state == OperationState::Succeeded {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(
+            store.get_operation(&cont.operation.id).unwrap().state,
+            OperationState::Succeeded
+        );
+    }
+}

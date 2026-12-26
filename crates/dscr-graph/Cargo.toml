@@ -1,0 +1,19 @@
+[package]
+name = "dscr-graph"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Transactional dynamic execution graph scheduler and engine coordinator for Deep Screen"
+
+[dependencies]
+dscr-core = { path = "../dscr-core" }
+dscr-policy = { path = "../dscr-policy" }
+dscr-store = { path = "../dscr-store" }
+dscr-supervisor = { path = "../dscr-supervisor" }
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

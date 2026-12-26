@@ -1,0 +1,17 @@
+[package]
+name = "dscr-chat"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Optional genai multi-provider chat runtime dispatching directly through dscr-mcp in-process"
+
+[dependencies]
+anyhow.workspace = true
+dscr-core = { path = "../dscr-core" }
+dscr-graph = { path = "../dscr-graph" }
+dscr-mcp = { path = "../dscr-mcp" }
+genai.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true

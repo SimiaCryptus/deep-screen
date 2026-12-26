@@ -1,0 +1,18 @@
+# Deep Screen — Agent Discovery Manifest
+name: deep-screen
+binary: dscr
+mcp_http: http://127.0.0.1:7890/mcp
+mcp_stdio: dscr mcp --agent <agent-name>
+onboarding_md: https://deep-screen.cognotik.com/onboarding.md
+cli_md: https://deep-screen.cognotik.com/cli.md
+install_sh: https://deep-screen.cognotik.com/install.sh
+tools:
+  - inspect_environment
+  - submit_operation
+  - attach_continuation
+  - poll_events
+  - get_execution_logs
+  - signal_execution
+  - send_input
+  - cancel_operation
+  - get_graph

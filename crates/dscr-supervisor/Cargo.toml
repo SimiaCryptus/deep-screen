@@ -1,0 +1,21 @@
+[package]
+name = "dscr-supervisor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Cross-platform OS process supervision, PTY multiplexing, environment introspection, and optional shim for Deep Screen"
+
+[dependencies]
+dscr-core = { path = "../dscr-core" }
+dscr-store = { path = "../dscr-store" }
+libc.workspace = true
+listeners.workspace = true
+portable-pty.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sysinfo.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

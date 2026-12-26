@@ -1,0 +1,15 @@
+# Deep Screen (dscr)
+
+> Persistent local process execution supervisor, dynamic execution graph scheduler, independent authorization broker, operational audit historian, and Rust-hosted Web UI for humans and AI agents.
+
+## Documentation
+- [Agent & Human Onboarding](https://deep-screen.cognotik.com/onboarding.md): Quickstart, canonical agent loop, MCP setup, and genai chat
+- [CLI, HTTP & MCP Reference](https://deep-screen.cognotik.com/cli.md): Every `dscr` subcommand, REST/SSE/WS endpoint, and MCP tool
+- [Execution Graph Model](https://deep-screen.cognotik.com/model.md): Operations vs Executions, dependency edges, and transactional concurrency invariants
+- [Wire & Policy Formats](https://deep-screen.cognotik.com/format.md): `policy.toml`, chunked log files, and `.dscr-audit.json` schema
+- [System Architecture](https://deep-screen.cognotik.com/architecture.md): 8-crate Rust workspace and supervisor lifecycle
+- [Security & Threat Model](https://deep-screen.cognotik.com/security.md): Authorization vs sandboxing, loopback guards, secret redaction, and LLM privacy boundary
+
+## Install
+- Installer script: https://deep-screen.cognotik.com/install.sh
+- Interactive Demo & Portal: https://deep-screen.cognotik.com/
