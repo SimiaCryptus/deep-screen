@@ -8,11 +8,21 @@ import type {
   Execution,
   GraphSnapshot,
   HealthResponse,
+  LsofEntry,
+  LsofResponse,
   Operation,
+  PidAttribution,
   PolicyRequest,
   PolicyRule,
   PresetCommand,
+  ProcSnapshot,
   ProviderStatus,
+  PsEntry,
+  PsResponse,
+  TopResponse,
+  TrackedPidRecord,
+  WrapperRequest,
+  WrapperStatusView,
 } from './client';
 
 interface DemoState {
@@ -24,7 +34,7 @@ interface DemoState {
   policyRules: PolicyRule[];
   policyRequests: PolicyRequest[];
   events: EventRecord[];
-  logs: Record<string, { stdout: string; stderr: string; pty: string }>;
+  logs: Record<string, { stdout: string; stderr: string; pty: string; trace?: string }>;
   controlledBy: Record<string, string | null>;
   chatSessions: ChatSession[];
   chatMessages: Record<string, ChatMessageRecord[]>;
@@ -808,6 +818,7 @@ export const demoApi = {
     cwd?: string;
     workspace?: string;
     interactive?: boolean;
+    wrapper?: WrapperRequest;
     intent?: { summary: string; tags?: string[] };
   }): Promise<{ operation: Operation }> => {
     const now = Date.now();
@@ -827,6 +838,7 @@ export const demoApi = {
         env_overrides: {},
         interactive: Boolean(body.interactive),
         max_retries: 0,
+        wrapper: body.wrapper ?? null,
       },
       join_mode: 'all',
       state: body.interactive ? 'running' : 'succeeded',
@@ -836,6 +848,9 @@ export const demoApi = {
     };
     state.operations.push(op);
 
+    const demoTrace = body.wrapper
+      ? `[demo ${body.wrapper.id}] execve("${body.command[0] ?? ''}", ${JSON.stringify(body.command)}) = 0\n[demo ${body.wrapper.id}] write(1, "...", 64) = 64\n[demo ${body.wrapper.id}] exit_group(0) = ?\n`
+      : '';
     const ex: Execution = {
       id: execId,
       op_id: opId,
@@ -847,6 +862,8 @@ export const demoApi = {
       stdout_bytes: 220,
       stderr_bytes: 0,
       pty_bytes: body.interactive ? 180 : 0,
+      wrapper_id: body.wrapper?.id ?? null,
+      trace_bytes: demoTrace.length,
       started_at_ms: now,
       ended_at_ms: body.interactive ? null : now + 420,
     };
@@ -854,8 +871,8 @@ export const demoApi = {
 
     const out = `\x1b[36m[demo]\x1b[0m Executed: ${body.command.join(' ')}\r\n\x1b[32m✓ Completed cleanly in simulated demo environment.\x1b[0m\r\n`;
     state.logs[execId] = body.interactive
-      ? { stdout: '', stderr: '', pty: `${out}$ ` }
-      : { stdout: out, stderr: '', pty: '' };
+      ? { stdout: '', stderr: '', pty: `${out}$ `, trace: demoTrace }
+      : { stdout: out, stderr: '', pty: '', trace: demoTrace };
 
     pushEvent(ws, op.created_by, 'operation.created', { command: body.command }, { graph_id: graphId, op_id: opId });
     pushEvent(
@@ -1026,11 +1043,115 @@ export const demoApi = {
     return { ok: true };
   },
 
-  getLogs: async (execId: string, stream: 'stdout' | 'stderr' | 'pty' = 'stdout') => {
-    const entry = state.logs[execId] ?? { stdout: '', stderr: '', pty: '' };
+  getLogs: async (execId: string, stream: 'stdout' | 'stderr' | 'pty' | 'trace' = 'stdout') => {
+    const entry = state.logs[execId] ?? { stdout: '', stderr: '', pty: '', trace: '' };
     const text = entry[stream] || '';
     return { exec_id: execId, stream, text, total_bytes: text.length };
   },
+
+  listWrappers: async (): Promise<{ wrappers: WrapperStatusView[] }> => ({
+    wrappers: [
+      {
+        id: 'strace',
+        name: 'strace',
+        description: 'Trace system calls and signals via strace (-f -o <trace_file>)',
+        binary: 'strace',
+        args: ['-f', '-o', '{trace_file}', '{extra_args}', '--', '{command}'],
+        default_extra_args: [],
+        mode: 'wrap',
+        output_mode: 'file',
+        enabled: true,
+        allow_extra_args: true,
+        supports_interactive: true,
+        env: {},
+        available: true,
+        resolved_path: '/usr/bin/strace',
+      },
+      {
+        id: 'perf_trace',
+        name: 'perf trace',
+        description: 'Low-overhead syscall tracing via perf trace (-o <trace_file>)',
+        binary: 'perf',
+        args: ['trace', '-o', '{trace_file}', '{extra_args}', '--', '{command}'],
+        default_extra_args: [],
+        mode: 'wrap',
+        output_mode: 'file',
+        enabled: true,
+        allow_extra_args: true,
+        supports_interactive: true,
+        env: {},
+        available: true,
+        resolved_path: '/usr/bin/perf',
+      },
+      {
+        id: 'bpftrace',
+        name: 'bpftrace',
+        description: 'eBPF tracing via bpftrace (-o <trace_file> -c <command>)',
+        binary: 'bpftrace',
+        args: ['-o', '{trace_file}', '-c', '{command_shell}', '{extra_args}'],
+        default_extra_args: [
+          '-e',
+          'tracepoint:raw_syscalls:sys_enter /pid == cpid/ { @[comm, args->id] = count(); }',
+        ],
+        mode: 'wrap',
+        output_mode: 'file',
+        enabled: true,
+        allow_extra_args: true,
+        supports_interactive: true,
+        env: {},
+        available: true,
+        resolved_path: '/usr/bin/bpftrace',
+      },
+      {
+        id: 'jai',
+        name: 'jai (casual)',
+        description: 'Sandbox command via Stanford SCS jai in casual mode (CoW home overlay, writable cwd)',
+        binary: 'jai',
+        args: ['-m', 'casual', '{extra_args}', '--', '{command}'],
+        default_extra_args: [],
+        mode: 'wrap',
+        output_mode: 'none',
+        enabled: true,
+        allow_extra_args: true,
+        supports_interactive: true,
+        env: {},
+        available: true,
+        resolved_path: '/usr/local/bin/jai',
+      },
+      {
+        id: 'jai_strict',
+        name: 'jai (strict)',
+        description: 'Sandbox command via Stanford SCS jai in strict mode (unprivileged jai user, empty home)',
+        binary: 'jai',
+        args: ['-m', 'strict', '{extra_args}', '--', '{command}'],
+        default_extra_args: [],
+        mode: 'wrap',
+        output_mode: 'none',
+        enabled: true,
+        allow_extra_args: true,
+        supports_interactive: true,
+        env: {},
+        available: true,
+        resolved_path: '/usr/local/bin/jai',
+      },
+      {
+        id: 'jai_bare',
+        name: 'jai (bare)',
+        description: 'Sandbox command via Stanford SCS jai in bare mode (empty home, current user credentials)',
+        binary: 'jai',
+        args: ['-m', 'bare', '{extra_args}', '--', '{command}'],
+        default_extra_args: [],
+        mode: 'wrap',
+        output_mode: 'none',
+        enabled: true,
+        allow_extra_args: true,
+        supports_interactive: true,
+        env: {},
+        available: true,
+        resolved_path: '/usr/local/bin/jai',
+      },
+    ],
+  }),
 
   listApprovals: async (pendingOnly = false) => {
     const list = pendingOnly
@@ -1349,4 +1470,368 @@ export const demoApi = {
     state.chatMessages[sessionId] = msgs;
     onEvent({ type: 'done' });
   },
+
+  ps: async (params?: {
+    workspace?: string;
+    exec_id?: string;
+    op_id?: string;
+    graph_id?: string;
+    pid?: number;
+    state?: string;
+    search?: string;
+    supervised_only?: boolean;
+    sort?: string;
+    order?: 'asc' | 'desc';
+    limit?: number;
+  }): Promise<PsResponse> => {
+    const entries = buildDemoPsEntries();
+    let filtered = entries.filter((e) => {
+      if (params?.supervised_only && !e.attribution.managed) return false;
+      if (params?.pid !== undefined && e.pid !== params.pid) return false;
+      if (params?.exec_id && e.attribution.exec_id !== params.exec_id) return false;
+      if (params?.op_id && e.attribution.op_id !== params.op_id) return false;
+      if (params?.graph_id && e.attribution.graph_id !== params.graph_id) return false;
+      if (params?.workspace && e.attribution.workspace !== params.workspace && !e.cwd?.startsWith(params.workspace)) return false;
+      if (params?.state && e.state.toLowerCase() !== params.state.toLowerCase()) return false;
+      if (params?.search) {
+        const q = params.search.toLowerCase();
+        if (!e.name.toLowerCase().includes(q) && !e.command.join(' ').toLowerCase().includes(q) && !String(e.pid).includes(q)) {
+          return false;
+        }
+      }
+      return true;
+    });
+    const sortKey = (params?.sort || 'cpu').toLowerCase();
+    const desc = params?.order ? params.order === 'desc' : sortKey !== 'pid' && sortKey !== 'name';
+    filtered = filtered.slice().sort((a, b) => {
+      let cmp = 0;
+      if (sortKey === 'cpu') cmp = a.cpu_percent - b.cpu_percent;
+      else if (sortKey === 'mem' || sortKey === 'memory' || sortKey === 'rss') cmp = a.rss_bytes - b.rss_bytes;
+      else if (sortKey === 'vsz') cmp = a.vsz_bytes - b.vsz_bytes;
+      else if (sortKey === 'io') cmp = (a.read_bytes + a.written_bytes) - (b.read_bytes + b.written_bytes);
+      else if (sortKey === 'fds') cmp = a.fd_count - b.fd_count;
+      else if (sortKey === 'threads') cmp = a.threads - b.threads;
+      else if (sortKey === 'name') cmp = a.name.localeCompare(b.name);
+      else cmp = a.pid - b.pid;
+      return desc ? -cmp : cmp;
+    });
+    const total = filtered.length;
+    if (params?.limit) filtered = filtered.slice(0, params.limit);
+    return { captured_at_ms: Date.now(), total, processes: filtered };
+  },
+
+  top: async (params?: {
+    sort_by?: string;
+    limit?: number;
+    workspace?: string;
+    exec_id?: string;
+    supervised_only?: boolean;
+  }): Promise<TopResponse> => {
+    const all = buildDemoPsEntries();
+    const sortBy = (params?.sort_by || 'cpu').toLowerCase();
+    const res = await demoApi.ps({
+      workspace: params?.workspace,
+      exec_id: params?.exec_id,
+      supervised_only: params?.supervised_only,
+      sort: sortBy,
+      order: 'desc',
+      limit: params?.limit ?? 25,
+    });
+    return {
+      captured_at_ms: Date.now(),
+      sort_by: sortBy,
+      system: {
+        cpu_count: 8,
+        cpu_usage_percent: 34.6,
+        load_avg: [1.42, 1.18, 0.96],
+        total_memory_bytes: 32 * 1024 * 1024 * 1024,
+        used_memory_bytes: 13.8 * 1024 * 1024 * 1024,
+        available_memory_bytes: 18.2 * 1024 * 1024 * 1024,
+        total_swap_bytes: 8 * 1024 * 1024 * 1024,
+        used_swap_bytes: 256 * 1024 * 1024,
+        uptime_secs: 184320,
+        process_count: all.length,
+        supervised_process_count: all.filter((p) => p.attribution.managed).length,
+      },
+      processes: res.processes,
+    };
+  },
+
+  getExecutionPids: async (execId: string): Promise<{ exec_id: string; pids: TrackedPidRecord[] }> => {
+    const all = buildDemoPsEntries();
+    const now = Date.now();
+    const matched = all.filter((p) => p.attribution.exec_id === execId);
+    return {
+      exec_id: execId,
+      pids: matched.map((p) => ({
+        exec_id: execId,
+        op_id: p.attribution.op_id ?? '',
+        pid: p.pid,
+        ppid: p.ppid ?? null,
+        role: p.attribution.role,
+        comm: p.name,
+        proc_start_time: p.start_time_secs,
+        first_seen_ms: now - p.run_time_secs * 1000,
+        last_seen_ms: now,
+        alive: true,
+      })),
+    };
+  },
+
+  getProc: async (pid: number, includeEnv = false): Promise<ProcSnapshot> => {
+    const all = buildDemoPsEntries();
+    const entry = all.find((p) => p.pid === pid);
+    if (!entry) throw new Error(`process ${pid} not found`);
+    const op = entry.attribution.op_id
+      ? state.operations.find((o) => o.id === entry.attribution.op_id)
+      : undefined;
+    return {
+      pid: entry.pid,
+      captured_at_ms: Date.now(),
+      alive: true,
+      comm: entry.name,
+      command: entry.command,
+      exe: entry.exe ?? `/usr/bin/${entry.name}`,
+      cwd: entry.cwd ?? WS_MAIN,
+      stat: {
+        state: entry.state === 'Run' ? 'R' : 'S',
+        ppid: entry.ppid ?? 1,
+        pgrp: entry.pid,
+        session: entry.pid,
+        tty_nr: 0,
+        utime_ticks: 4120,
+        stime_ticks: 980,
+        num_threads: entry.threads,
+        starttime_ticks: entry.start_time_secs * 100,
+        vsize_bytes: entry.vsz_bytes,
+        rss_pages: Math.floor(entry.rss_bytes / 4096),
+      },
+      status: {
+        Name: entry.name,
+        State: entry.state === 'Run' ? 'R (running)' : 'S (sleeping)',
+        Pid: String(entry.pid),
+        PPid: String(entry.ppid ?? 1),
+        Threads: String(entry.threads),
+        VmSize: `${Math.round(entry.vsz_bytes / 1024)} kB`,
+        VmRSS: `${Math.round(entry.rss_bytes / 1024)} kB`,
+        voluntary_ctxt_switches: '14820',
+        nonvoluntary_ctxt_switches: '412',
+      },
+      io: {
+        rchar: entry.read_bytes * 2,
+        wchar: entry.written_bytes * 2,
+        syscr: 8420,
+        syscw: 3190,
+        read_bytes: entry.read_bytes,
+        write_bytes: entry.written_bytes,
+        cancelled_write_bytes: 0,
+      },
+      limits: [
+        { resource: 'Max open files', soft: '1048576', hard: '1048576', units: 'files' },
+        { resource: 'Max processes', soft: '126912', hard: '126912', units: 'processes' },
+        { resource: 'Max resident set', soft: 'unlimited', hard: 'unlimited', units: 'bytes' },
+        { resource: 'Max stack size', soft: '8388608', hard: 'unlimited', units: 'bytes' },
+      ],
+      cgroup: ['0::/user.slice/user-1000.slice/session-2.scope'],
+      oom_score: 12,
+      oom_score_adj: 0,
+      fd_count: entry.fd_count,
+      thread_ids: Array.from({ length: Math.min(entry.threads, 8) }, (_, i) => entry.pid + i),
+      environ: includeEnv
+        ? {
+            PATH: '/usr/local/bin:/usr/bin:/bin',
+            HOME: '/home/dev',
+            ...(op?.spec.env_overrides ?? {}),
+          }
+        : null,
+      attribution: entry.attribution,
+    };
+  },
+
+  getExecutionProc: async (execId: string, includeEnv = false): Promise<{ exec_id: string; processes: ProcSnapshot[] }> => {
+    const { pids } = await demoApi.getExecutionPids(execId);
+    const processes = await Promise.all(pids.map((p) => demoApi.getProc(p.pid, includeEnv)));
+    return { exec_id: execId, processes };
+  },
+
+  lsof: async (params?: {
+    pid?: number;
+    exec_id?: string;
+    op_id?: string;
+    workspace?: string;
+    kind?: string;
+    path_contains?: string;
+    listening_only?: boolean;
+    supervised_only?: boolean;
+    limit?: number;
+  }): Promise<LsofResponse> => {
+    const all = buildDemoLsofEntries();
+    let filtered = all.filter((e) => {
+      if (params?.supervised_only && !e.attribution.managed) return false;
+      if (params?.pid !== undefined && e.pid !== params.pid) return false;
+      if (params?.exec_id && e.attribution.exec_id !== params.exec_id) return false;
+      if (params?.op_id && e.attribution.op_id !== params.op_id) return false;
+      if (params?.workspace && e.attribution.workspace !== params.workspace) return false;
+      if (params?.kind && e.kind !== params.kind) return false;
+      if (params?.listening_only && e.socket?.state !== 'LISTEN') return false;
+      if (params?.path_contains) {
+        const q = params.path_contains.toLowerCase();
+        const hit =
+          e.target.toLowerCase().includes(q) ||
+          (e.socket?.local_addr.toLowerCase().includes(q) ?? false) ||
+          (e.socket?.remote_addr?.toLowerCase().includes(q) ?? false);
+        if (!hit) return false;
+      }
+      return true;
+    });
+    const total = filtered.length;
+    if (params?.limit) filtered = filtered.slice(0, params.limit);
+    return { captured_at_ms: Date.now(), total, entries: filtered };
+  },
 };
+
+function buildDemoPsEntries(): PsEntry[] {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const entries: PsEntry[] = [];
+  for (const ex of state.executions) {
+    if (ex.state !== 'running' || !ex.pid) continue;
+    const op = state.operations.find((o) => o.id === ex.op_id);
+    if (!op) continue;
+    const attr: PidAttribution = {
+      managed: true,
+      role: 'root',
+      exec_id: ex.id,
+      op_id: op.id,
+      graph_id: op.graph_id,
+      workspace: op.workspace,
+      created_by: op.created_by,
+      wrapper_id: ex.wrapper_id ?? null,
+    };
+    const isVite = ex.id === 'exec_01JDEV01';
+    const isCargo = ex.id === 'exec_01JPTY01';
+    const rss = isVite ? 148 * 1024 * 1024 : isCargo ? 412 * 1024 * 1024 : 96 * 1024 * 1024;
+    const cpu = isVite ? 4.2 : isCargo ? 22.8 : 11.4;
+    entries.push({
+      pid: ex.pid,
+      ppid: 1,
+      uid: '1000',
+      state: isCargo ? 'Run' : 'Sleep',
+      cpu_percent: cpu,
+      mem_percent: Number(((rss / (32 * 1024 * 1024 * 1024)) * 100).toFixed(2)),
+      rss_bytes: rss,
+      vsz_bytes: rss * 3,
+      read_bytes: isCargo ? 84 * 1024 * 1024 : 18 * 1024 * 1024,
+      written_bytes: isCargo ? 26 * 1024 * 1024 : 4 * 1024 * 1024,
+      threads: isVite ? 11 : 8,
+      fd_count: isVite ? 42 : 28,
+      start_time_secs: nowSec - 1800,
+      run_time_secs: 1800,
+      name: op.spec.command[0] ?? 'process',
+      command: op.spec.command,
+      cwd: op.spec.cwd,
+      exe: `/usr/bin/${op.spec.command[0] ?? 'process'}`,
+      listening_ports: isVite
+        ? [{ protocol: 'tcp', address: '127.0.0.1', port: 3000, pid: ex.pid }]
+        : [],
+      attribution: attr,
+    });
+    if (isVite) {
+      entries.push({
+        pid: ex.pid + 1,
+        ppid: ex.pid,
+        uid: '1000',
+        state: 'Sleep',
+        cpu_percent: 1.9,
+        mem_percent: 0.24,
+        rss_bytes: 78 * 1024 * 1024,
+        vsz_bytes: 290 * 1024 * 1024,
+        read_bytes: 12 * 1024 * 1024,
+        written_bytes: 2 * 1024 * 1024,
+        threads: 6,
+        fd_count: 19,
+        start_time_secs: nowSec - 1795,
+        run_time_secs: 1795,
+        name: 'esbuild',
+        command: ['esbuild', '--service=0.24.0', '--ping'],
+        cwd: op.spec.cwd,
+        exe: `${op.spec.cwd}/node_modules/@esbuild/linux-x64/bin/esbuild`,
+        listening_ports: [],
+        attribution: { ...attr, role: 'child' },
+      });
+    }
+  }
+  entries.push({
+    pid: 9812,
+    ppid: 1,
+    uid: '1000',
+    state: 'Sleep',
+    cpu_percent: 0.6,
+    mem_percent: 0.31,
+    rss_bytes: 102 * 1024 * 1024,
+    vsz_bytes: 420 * 1024 * 1024,
+    read_bytes: 6 * 1024 * 1024,
+    written_bytes: 12 * 1024 * 1024,
+    threads: 4,
+    fd_count: 24,
+    start_time_secs: nowSec - 14400,
+    run_time_secs: 14400,
+    name: 'postgres',
+    command: ['postgres', '-D', '/var/lib/postgresql/data'],
+    cwd: WS_MAIN,
+    exe: '/usr/lib/postgresql/16/bin/postgres',
+    listening_ports: [{ protocol: 'tcp', address: '127.0.0.1', port: 5432, pid: 9812 }],
+    attribution: {
+      managed: false,
+      role: 'unmanaged_os_process',
+    },
+  });
+  return entries;
+}
+
+function buildDemoLsofEntries(): LsofEntry[] {
+  const entries: LsofEntry[] = [];
+  for (const p of buildDemoPsEntries()) {
+    entries.push({
+      pid: p.pid,
+      comm: p.name,
+      fd: '0',
+      kind: 'pipe',
+      target: `pipe:[${100000 + p.pid}]`,
+      flags: '0100000',
+      pos: 0,
+      socket: null,
+      attribution: p.attribution,
+    });
+    entries.push({
+      pid: p.pid,
+      comm: p.name,
+      fd: '3',
+      kind: 'file',
+      target: `${p.cwd ?? WS_MAIN}/package.json`,
+      flags: '0100000',
+      pos: 1024,
+      socket: null,
+      attribution: p.attribution,
+    });
+    for (const lp of p.listening_ports) {
+      entries.push({
+        pid: p.pid,
+        comm: p.name,
+        fd: '12',
+        kind: 'socket',
+        target: `socket:[${200000 + lp.port}]`,
+        flags: '02004002',
+        pos: 0,
+        socket: {
+          protocol: lp.protocol,
+          local_addr: `${lp.address}:${lp.port}`,
+          remote_addr: '0.0.0.0:0',
+          state: 'LISTEN',
+          inode: 200000 + lp.port,
+        },
+        attribution: p.attribution,
+      });
+    }
+  }
+  return entries;
+}

@@ -159,6 +159,226 @@ pub struct Intent {
     pub parent_conversation: Option<String>,
 }
 
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WrapperMode {
+    /// Wrap the target command argv directly (e.g. `strace -f -o {trace_file} -- {command}`).
+    #[default]
+    Wrap,
+    /// Spawn the target command normally and attach the wrapper as a managed sidecar process using `{pid}`.
+    Attach,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WrapperOutputMode {
+    /// Wrapper writes trace output directly to `{trace_file}` (managed by Deep Screen's LogStore).
+    #[default]
+    File,
+    /// Wrapper writes trace output to its own stdout/stderr, which Deep Screen captures into the trace stream (used with `attach` mode).
+    Stdio,
+    /// Wrapper does not capture a separate trace stream (e.g. sandboxing/isolation wrappers like `jai`).
+    None,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WrapperDefinition {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub binary: String,
+    /// Argument template. Supported placeholders:
+    /// `{trace_file}`, `{command}` (expands to target argv), `{command_shell}` (POSIX-quoted command string),
+    /// `{extra_args}` (expands to per-op args or `default_extra_args`), `{pid}` (attach mode), `{cwd}`, `{exec_id}`, `{op_id}`.
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// Fallback arguments substituted for `{extra_args}` when the operation does not provide custom wrapper args.
+    #[serde(default)]
+    pub default_extra_args: Vec<String>,
+    #[serde(default)]
+    pub mode: WrapperMode,
+    #[serde(default)]
+    pub output_mode: WrapperOutputMode,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub allow_extra_args: bool,
+    #[serde(default = "default_true")]
+    pub supports_interactive: bool,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WrapperConfig {
+    #[serde(default)]
+    pub wrappers: Vec<WrapperDefinition>,
+}
+
+impl Default for WrapperConfig {
+    fn default() -> Self {
+        Self {
+            wrappers: vec![
+                WrapperDefinition {
+                    id: "strace".into(),
+                    name: "strace".into(),
+                    description: "Trace system calls and signals via strace (-f -o <trace_file>)"
+                        .into(),
+                    binary: "strace".into(),
+                    args: vec![
+                        "-f".into(),
+                        "-o".into(),
+                        "{trace_file}".into(),
+                        "{extra_args}".into(),
+                        "--".into(),
+                        "{command}".into(),
+                    ],
+                    default_extra_args: vec![],
+                    mode: WrapperMode::Wrap,
+                    output_mode: WrapperOutputMode::File,
+                    enabled: true,
+                    allow_extra_args: true,
+                    supports_interactive: true,
+                    env: BTreeMap::new(),
+                },
+                WrapperDefinition {
+                    id: "perf_trace".into(),
+                    name: "perf trace".into(),
+                    description:
+                        "Low-overhead syscall tracing via perf trace (-o <trace_file>)".into(),
+                    binary: "perf".into(),
+                    args: vec![
+                        "trace".into(),
+                        "-o".into(),
+                        "{trace_file}".into(),
+                        "{extra_args}".into(),
+                        "--".into(),
+                        "{command}".into(),
+                    ],
+                    default_extra_args: vec![],
+                    mode: WrapperMode::Wrap,
+                    output_mode: WrapperOutputMode::File,
+                    enabled: true,
+                    allow_extra_args: true,
+                    supports_interactive: true,
+                    env: BTreeMap::new(),
+                },
+                WrapperDefinition {
+                    id: "bpftrace".into(),
+                    name: "bpftrace".into(),
+                    description:
+                        "eBPF tracing via bpftrace (-o <trace_file> -c <command>)".into(),
+                    binary: "bpftrace".into(),
+                    args: vec![
+                        "-o".into(),
+                        "{trace_file}".into(),
+                        "-c".into(),
+                        "{command_shell}".into(),
+                        "{extra_args}".into(),
+                    ],
+                    default_extra_args: vec![
+                        "-e".into(),
+                        "tracepoint:raw_syscalls:sys_enter /pid == cpid/ { @[comm, args->id] = count(); }".into(),
+                    ],
+                    mode: WrapperMode::Wrap,
+                    output_mode: WrapperOutputMode::File,
+                    enabled: true,
+                    allow_extra_args: true,
+                    supports_interactive: true,
+                    env: BTreeMap::new(),
+                },
+                WrapperDefinition {
+                    id: "jai".into(),
+                    name: "jai (casual)".into(),
+                    description:
+                        "Sandbox command via Stanford SCS jai in casual mode (CoW home overlay, writable cwd)"
+                            .into(),
+                    binary: "jai".into(),
+                    args: vec![
+                        "-m".into(),
+                        "casual".into(),
+                        "{extra_args}".into(),
+                        "--".into(),
+                        "{command}".into(),
+                    ],
+                    default_extra_args: vec![],
+                    mode: WrapperMode::Wrap,
+                    output_mode: WrapperOutputMode::None,
+                    enabled: true,
+                    allow_extra_args: true,
+                    supports_interactive: true,
+                    env: BTreeMap::new(),
+                },
+                WrapperDefinition {
+                    id: "jai_strict".into(),
+                    name: "jai (strict)".into(),
+                    description:
+                        "Sandbox command via Stanford SCS jai in strict mode (unprivileged jai user, empty home)"
+                            .into(),
+                    binary: "jai".into(),
+                    args: vec![
+                        "-m".into(),
+                        "strict".into(),
+                        "{extra_args}".into(),
+                        "--".into(),
+                        "{command}".into(),
+                    ],
+                    default_extra_args: vec![],
+                    mode: WrapperMode::Wrap,
+                    output_mode: WrapperOutputMode::None,
+                    enabled: true,
+                    allow_extra_args: true,
+                    supports_interactive: true,
+                    env: BTreeMap::new(),
+                },
+                WrapperDefinition {
+                    id: "jai_bare".into(),
+                    name: "jai (bare)".into(),
+                    description:
+                        "Sandbox command via Stanford SCS jai in bare mode (empty home, current user credentials)"
+                            .into(),
+                    binary: "jai".into(),
+                    args: vec![
+                        "-m".into(),
+                        "bare".into(),
+                        "{extra_args}".into(),
+                        "--".into(),
+                        "{command}".into(),
+                    ],
+                    default_extra_args: vec![],
+                    mode: WrapperMode::Wrap,
+                    output_mode: WrapperOutputMode::None,
+                    enabled: true,
+                    allow_extra_args: true,
+                    supports_interactive: true,
+                    env: BTreeMap::new(),
+                },
+            ],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WrapperStatusView {
+    #[serde(flatten)]
+    pub definition: WrapperDefinition,
+    pub available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_path: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WrapperRequest {
+    pub id: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OperationSpec {
     pub command: Vec<String>,
@@ -177,6 +397,43 @@ pub struct OperationSpec {
     pub locks: Vec<String>,
     #[serde(default)]
     pub allocate_port_envs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wrapper: Option<WrapperRequest>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wrappers: Vec<WrapperRequest>,
+}
+
+impl OperationSpec {
+    /// Returns the ordered list of wrappers (combining `wrappers` and legacy single `wrapper`, deduplicated by id).
+    pub fn effective_wrappers(&self) -> Vec<WrapperRequest> {
+        merge_wrapper_requests(&self.wrappers, self.wrapper.as_ref())
+    }
+}
+
+pub fn merge_wrapper_requests(
+    wrappers: &[WrapperRequest],
+    single: Option<&WrapperRequest>,
+) -> Vec<WrapperRequest> {
+    let mut out: Vec<WrapperRequest> = Vec::with_capacity(wrappers.len() + usize::from(single.is_some()));
+    for w in wrappers {
+        let id = w.id.trim();
+        if !id.is_empty() && !out.iter().any(|existing| existing.id == id) {
+            out.push(WrapperRequest {
+                id: id.to_string(),
+                args: w.args.clone(),
+            });
+        }
+    }
+    if let Some(w) = single {
+        let id = w.id.trim();
+        if !id.is_empty() && !out.iter().any(|existing| existing.id == id) {
+            out.push(WrapperRequest {
+                id: id.to_string(),
+                args: w.args.clone(),
+            });
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -403,6 +660,12 @@ pub struct Execution {
     pub stdout_bytes: u64,
     pub stderr_bytes: u64,
     pub pty_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wrapper_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wrapper_ids: Vec<String>,
+    #[serde(default)]
+    pub trace_bytes: u64,
     pub started_at_ms: i64,
     pub ended_at_ms: Option<i64>,
 }
@@ -420,6 +683,8 @@ pub struct PolicyDecision {
     pub effect: PolicyEffect,
     pub matched_rule: String,
     pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_wrapper: Option<WrapperRequest>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -477,6 +742,8 @@ pub struct PolicyRequest {
     pub command_regex: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interactive: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub require_wrapper: Option<String>,
     pub reason: String,
     pub status: ApprovalStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -500,6 +767,8 @@ pub struct RequestPreauthorizationRequest {
     pub command_regex: Option<String>,
     #[serde(default)]
     pub interactive: Option<bool>,
+    #[serde(default)]
+    pub require_wrapper: Option<String>,
     #[serde(default)]
     pub reason: String,
 }
@@ -579,6 +848,12 @@ pub struct ExecutionSummary {
     pub ended_at_ms: Option<i64>,
     pub stdout_bytes: u64,
     pub stderr_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wrapper_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wrapper_ids: Vec<String>,
+    #[serde(default)]
+    pub trace_bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -666,6 +941,10 @@ pub struct SubmitOperationRequest {
     pub locks: Vec<String>,
     #[serde(default)]
     pub allocate_port_envs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wrapper: Option<WrapperRequest>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wrappers: Vec<WrapperRequest>,
     #[serde(default)]
     pub intent: Intent,
     #[serde(default)]
@@ -777,6 +1056,7 @@ pub enum LogStream {
     Stdout,
     Stderr,
     Pty,
+    Trace,
 }
 
 impl LogStream {
@@ -785,6 +1065,7 @@ impl LogStream {
             Self::Stdout => "stdout",
             Self::Stderr => "stderr",
             Self::Pty => "pty",
+            Self::Trace => "trace",
         }
     }
 
@@ -792,7 +1073,290 @@ impl LogStream {
         match s {
             "stderr" => Self::Stderr,
             "pty" => Self::Pty,
+            "trace" => Self::Trace,
             _ => Self::Stdout,
         }
     }
+}
+
+// --- Process Introspection, PID Tracking, /proc, ps, top, lsof ---
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PidAttribution {
+    pub managed: bool,
+    /// One of `"root"`, `"child"`, `"sidecar"`, or `"unmanaged_os_process"`.
+    pub role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exec_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub op_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graph_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wrapper_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wrapper_ids: Vec<String>,
+}
+
+impl PidAttribution {
+    pub fn unmanaged() -> Self {
+        Self {
+            managed: false,
+            role: "unmanaged_os_process".into(),
+            exec_id: None,
+            op_id: None,
+            graph_id: None,
+            workspace: None,
+            created_by: None,
+            wrapper_id: None,
+            wrapper_ids: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrackedPidRecord {
+    pub exec_id: String,
+    pub op_id: String,
+    pub pid: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ppid: Option<u32>,
+    /// `"root"`, `"child"`, or `"sidecar"`.
+    pub role: String,
+    #[serde(default)]
+    pub comm: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proc_start_time: Option<u64>,
+    pub first_seen_ms: i64,
+    pub last_seen_ms: i64,
+    pub alive: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ProcIoStats {
+    pub rchar: u64,
+    pub wchar: u64,
+    pub syscr: u64,
+    pub syscw: u64,
+    pub read_bytes: u64,
+    pub write_bytes: u64,
+    pub cancelled_write_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProcLimitEntry {
+    pub resource: String,
+    pub soft: String,
+    pub hard: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub units: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ProcStatSummary {
+    pub state: String,
+    pub ppid: Option<u32>,
+    pub pgrp: Option<i32>,
+    pub session: Option<i32>,
+    pub tty_nr: Option<i32>,
+    pub utime_ticks: u64,
+    pub stime_ticks: u64,
+    pub num_threads: u32,
+    pub starttime_ticks: u64,
+    pub vsize_bytes: u64,
+    pub rss_pages: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProcSnapshot {
+    pub pid: u32,
+    pub captured_at_ms: i64,
+    pub alive: bool,
+    pub comm: String,
+    pub command: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exe: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stat: Option<ProcStatSummary>,
+    #[serde(default)]
+    pub status: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub io: Option<ProcIoStats>,
+    #[serde(default)]
+    pub limits: Vec<ProcLimitEntry>,
+    #[serde(default)]
+    pub cgroup: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oom_score: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oom_score_adj: Option<i32>,
+    pub fd_count: usize,
+    #[serde(default)]
+    pub thread_ids: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environ: Option<BTreeMap<String, String>>,
+    pub attribution: PidAttribution,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PsQuery {
+    #[serde(default)]
+    pub workspace: Option<String>,
+    #[serde(default)]
+    pub exec_id: Option<String>,
+    #[serde(default)]
+    pub op_id: Option<String>,
+    #[serde(default)]
+    pub graph_id: Option<String>,
+    #[serde(default)]
+    pub pid: Option<u32>,
+    #[serde(default)]
+    pub state: Option<String>,
+    #[serde(default)]
+    pub search: Option<String>,
+    #[serde(default)]
+    pub supervised_only: bool,
+    #[serde(default)]
+    pub sort: Option<String>,
+    #[serde(default)]
+    pub order: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PsEntry {
+    pub pid: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ppid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uid: Option<String>,
+    pub state: String,
+    pub cpu_percent: f32,
+    pub mem_percent: f32,
+    pub rss_bytes: u64,
+    pub vsz_bytes: u64,
+    pub read_bytes: u64,
+    pub written_bytes: u64,
+    pub threads: u32,
+    pub fd_count: usize,
+    pub start_time_secs: u64,
+    pub run_time_secs: u64,
+    pub name: String,
+    pub command: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exe: Option<String>,
+    #[serde(default)]
+    pub listening_ports: Vec<ListeningPort>,
+    pub attribution: PidAttribution,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PsResponse {
+    pub captured_at_ms: i64,
+    pub total: usize,
+    pub processes: Vec<PsEntry>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TopQuery {
+    #[serde(default)]
+    pub sort_by: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub workspace: Option<String>,
+    #[serde(default)]
+    pub exec_id: Option<String>,
+    #[serde(default)]
+    pub supervised_only: bool,
+    #[serde(default)]
+    pub sample_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SystemSummary {
+    pub cpu_count: usize,
+    pub cpu_usage_percent: f32,
+    pub load_avg: [f64; 3],
+    pub total_memory_bytes: u64,
+    pub used_memory_bytes: u64,
+    pub available_memory_bytes: u64,
+    pub total_swap_bytes: u64,
+    pub used_swap_bytes: u64,
+    pub uptime_secs: u64,
+    pub process_count: usize,
+    pub supervised_process_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TopResponse {
+    pub captured_at_ms: i64,
+    pub sort_by: String,
+    pub system: SystemSummary,
+    pub processes: Vec<PsEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SocketEndpointInfo {
+    pub protocol: String,
+    pub local_addr: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_addr: Option<String>,
+    pub state: String,
+    pub inode: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LsofEntry {
+    pub pid: u32,
+    pub comm: String,
+    pub fd: String,
+    /// One of `"file"`, `"socket"`, `"pipe"`, `"anon_inode"`, `"device"`, `"other"`.
+    pub kind: String,
+    pub target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flags: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pos: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub socket: Option<SocketEndpointInfo>,
+    pub attribution: PidAttribution,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LsofQuery {
+    #[serde(default)]
+    pub pid: Option<u32>,
+    #[serde(default)]
+    pub exec_id: Option<String>,
+    #[serde(default)]
+    pub op_id: Option<String>,
+    #[serde(default)]
+    pub workspace: Option<String>,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub path_contains: Option<String>,
+    #[serde(default)]
+    pub listening_only: bool,
+    #[serde(default)]
+    pub supervised_only: bool,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LsofResponse {
+    pub captured_at_ms: i64,
+    pub total: usize,
+    pub entries: Vec<LsofEntry>,
 }

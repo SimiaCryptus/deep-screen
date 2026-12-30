@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Bot, Check, Plus, RefreshCw, Send, Square, Trash2, Wrench, X } from 'lucide-react';
+import { ArrowUp, Bot, Check, Copy, Plus, RefreshCw, Send, Square, Trash2, Wrench, X } from 'lucide-react';
 import {
   api,
   getApiBase,
@@ -64,6 +64,8 @@ export const ChatPanel: React.FC<Props> = ({
   const [model, setModel] = useState<string>(() => loadSavedModel(loadSavedProvider()));
   const [input, setInput] = useState('');
   const [streaming, setStreaming] = useState(false);
+  const [showBackToTop, setShowBackToTop] = useState(false);
+  const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
 
   const activeId = selectedSessionId;
   const activeIdRef = useRef<string | null>(activeId);
@@ -72,7 +74,40 @@ export const ChatPanel: React.FC<Props> = ({
   const streamingSessionIdRef = useRef<string | null>(null);
   const messagesLoadSeqRef = useRef(0);
   const modelsLoadSeqRef = useRef(0);
+  const transcriptScrollRef = useRef<HTMLDivElement>(null);
   const transcriptEndRef = useRef<HTMLDivElement>(null);
+  const copyTimerRef = useRef<number | null>(null);
+
+  const handleTranscriptScroll = () => {
+    const el = transcriptScrollRef.current;
+    setShowBackToTop(Boolean(el && el.scrollTop > 120));
+  };
+
+  const scrollToTop = () => {
+    transcriptScrollRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
+    if (typeof window !== 'undefined' && window.scrollY > 0) {
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+  };
+
+  const copyRawMarkdown = (id: string, raw: string) => {
+    const done = () => {
+      setCopiedMsgId(id);
+      if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = window.setTimeout(() => setCopiedMsgId(null), 1500);
+    };
+    if (navigator.clipboard?.writeText) {
+      void navigator.clipboard.writeText(raw).then(done).catch(() => {});
+    } else {
+      const ta = document.createElement('textarea');
+      ta.value = raw;
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      document.body.removeChild(ta);
+      done();
+    }
+  };
 
   // Resolve initial/valid provider once configured providers load, respecting localStorage.
   useEffect(() => {
@@ -510,7 +545,12 @@ export const ChatPanel: React.FC<Props> = ({
       </aside>
 
       <section className="flex-1 min-w-0 min-h-[420px] dscr-card p-4 flex flex-col overflow-hidden">
-        <div className="flex-1 min-h-0 overflow-auto space-y-3 pr-1">
+        <div className="relative flex-1 min-h-0 flex flex-col">
+        <div
+          ref={transcriptScrollRef}
+          onScroll={handleTranscriptScroll}
+          className="flex-1 min-h-0 overflow-auto space-y-3 pr-1"
+        >
           {messages.map((m) => {
             const approvalObj =
               m.role === 'tool' &&
@@ -529,6 +569,10 @@ export const ChatPanel: React.FC<Props> = ({
             const isStillPending = Boolean(approvalObj?.id && pendingApprovalIds.has(approvalObj.id));
             const toolName =
               typeof m.tool_calls?.name === 'string' ? m.tool_calls.name : 'tool';
+            const rawMarkdown =
+              typeof m.content.text === 'string'
+                ? m.content.text
+                : JSON.stringify(m.content, null, 2);
 
             return (
               <div
@@ -543,10 +587,31 @@ export const ChatPanel: React.FC<Props> = ({
                     : 'bg-[var(--surface-alt)] border border-[var(--border)] mr-4'
                 }`}
               >
-                <div className="text-[10px] uppercase font-semibold dscr-muted mb-1 flex items-center gap-1.5">
-                  {m.role === 'tool' && <Wrench className="w-3 h-3" />}
-                  {m.role === 'tool' ? `tool · ${toolName}` : m.role}
-                  {m.linked_op_id && <span className="font-mono">· {m.linked_op_id}</span>}
+                <div className="text-[10px] uppercase font-semibold dscr-muted mb-1 flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    {m.role === 'tool' && <Wrench className="w-3 h-3 shrink-0" />}
+                    <span>{m.role === 'tool' ? `tool · ${toolName}` : m.role}</span>
+                    {m.linked_op_id && <span className="font-mono truncate">· {m.linked_op_id}</span>}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => copyRawMarkdown(m.id, rawMarkdown)}
+                    title="Copy raw Markdown to clipboard"
+                    aria-label="Copy raw Markdown"
+                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-[var(--border)] hover:border-[var(--accent)] hover:text-[var(--text)] normal-case font-normal cursor-pointer shrink-0"
+                  >
+                    {copiedMsgId === m.id ? (
+                      <>
+                        <Check className="w-3 h-3 text-[var(--success)]" />
+                        <span>Copied</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-3 h-3" />
+                        <span>Copy MD</span>
+                      </>
+                    )}
+                  </button>
                 </div>
 
                 {approvalObj?.id && (
@@ -619,7 +684,32 @@ export const ChatPanel: React.FC<Props> = ({
           {liveItems.map((item, idx) => (
             <div key={idx} className="p-2.5 rounded-lg text-xs bg-[var(--surface-alt)] border border-[var(--border)]">
               {item.kind === 'status' && <div className="dscr-muted italic">{item.text}</div>}
-              {item.kind === 'text' && <ChatMarkdown content={item.text ?? ''} />}
+              {item.kind === 'text' && (
+                <div>
+                  <div className="flex justify-end mb-1">
+                    <button
+                      type="button"
+                      onClick={() => copyRawMarkdown(`live_${idx}`, item.text ?? '')}
+                      title="Copy raw Markdown to clipboard"
+                      aria-label="Copy raw Markdown"
+                      className="inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded border border-[var(--border)] dscr-muted hover:border-[var(--accent)] hover:text-[var(--text)] cursor-pointer"
+                    >
+                      {copiedMsgId === `live_${idx}` ? (
+                        <>
+                          <Check className="w-3 h-3 text-[var(--success)]" />
+                          <span>Copied</span>
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="w-3 h-3" />
+                          <span>Copy MD</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
+                  <ChatMarkdown content={item.text ?? ''} />
+                </div>
+              )}
               {item.kind === 'tool_call' && (
                 <div className="font-mono text-[11px]">
                   <span className="text-[var(--accent)]">tool_call:</span> {item.name}(
@@ -692,6 +782,19 @@ export const ChatPanel: React.FC<Props> = ({
             </div>
           ))}
           <div ref={transcriptEndRef} />
+        </div>
+        {showBackToTop && (
+          <button
+            type="button"
+            onClick={scrollToTop}
+            title="Scroll back to top of conversation"
+            aria-label="Back to top"
+            className="absolute bottom-3 right-4 inline-flex items-center gap-1 text-xs px-2.5 py-1.5 rounded-full bg-[var(--surface)] border border-[var(--border)] shadow-lg hover:border-[var(--accent)] text-[var(--text)] cursor-pointer z-10"
+          >
+            <ArrowUp className="w-3.5 h-3.5 text-[var(--accent)]" />
+            <span>Back to top</span>
+          </button>
+        )}
         </div>
 
         <form onSubmit={handleSend} className="mt-3 flex gap-2 pt-3 border-t border-[var(--border)] shrink-0">

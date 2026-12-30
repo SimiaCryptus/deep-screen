@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Activity,
   Bot,
   Check,
   ChevronRight,
@@ -27,6 +28,7 @@ import {
 import { themes } from './themes.js';
 import { TopBar } from './components/TopBar';
 import { EnvironmentView } from './components/EnvironmentView';
+import { ProcessInspector } from './components/ProcessInspector';
 import { GraphView } from './components/GraphView';
 import { TerminalView } from './components/TerminalView';
 import { ApprovalQueue } from './components/ApprovalQueue';
@@ -128,6 +130,8 @@ export const App: React.FC = () => {
     opId: selectedOpId,
     execId: selectedExecId,
     stream: terminalStream,
+    processSubTab,
+    pid: selectedPid,
     chatSessionId: selectedChatSessionId,
     ruleFilter,
     auditQuery,
@@ -223,6 +227,7 @@ export const App: React.FC = () => {
 
   const navItems: { id: Tab; label: string; icon: React.ReactNode; badge?: number }[] = [
     { id: 'environment', label: 'Environment', icon: <Layers className="w-4 h-4" /> },
+    { id: 'processes', label: 'Process Inspector', icon: <Activity className="w-4 h-4" /> },
     { id: 'graph', label: 'Execution Graph', icon: <GitBranch className="w-4 h-4" /> },
     { id: 'terminal', label: 'Terminal & Logs', icon: <Terminal className="w-4 h-4" /> },
     {
@@ -254,6 +259,7 @@ export const App: React.FC = () => {
 
   return (
     <div className="min-h-screen flex flex-col">
+      <div className="sticky top-0 z-30 bg-[var(--surface)]">
       <TopBar
         health={health}
         mode={mode}
@@ -277,6 +283,7 @@ export const App: React.FC = () => {
         }}
         onLogout={mode !== 'demo' && health?.authenticated ? () => void handleLogout() : undefined}
       />
+      </div>
 
       {mode !== 'demo' && health && !health.authenticated ? (
         <main className="flex-1 flex items-center justify-center p-6">
@@ -332,6 +339,7 @@ export const App: React.FC = () => {
         </main>
       ) : (
         <>
+          <div className="sticky top-[49px] z-20">
           <nav className="flex items-center gap-1 overflow-x-auto border-b border-[var(--border)] bg-[var(--surface)] px-4 py-1.5">
             {navItems.map((item) => (
               <button
@@ -398,6 +406,7 @@ export const App: React.FC = () => {
               )}
             </button>
           </div>
+          </div>
 
           <main
             className={`flex-1 flex flex-col p-4 w-full mx-auto min-h-0 ${
@@ -412,6 +421,44 @@ export const App: React.FC = () => {
                 onRefresh={() => void refreshAll(workspace)}
                 onInspectExec={(id) => {
                   updateUiState({ execId: id, tab: 'terminal', stream: 'live' }, 'push');
+                }}
+                onInspectGraph={(gid) => {
+                  updateUiState({ graphId: gid, opId: null, tab: 'graph' }, 'push');
+                }}
+                onInspectProcess={(pid, execId) => {
+                  updateUiState(
+                    {
+                      tab: 'processes',
+                      processSubTab: pid !== null ? 'proc' : 'top',
+                      pid,
+                      execId: execId ?? null,
+                    },
+                    'push'
+                  );
+                }}
+              />
+            )}
+            {tab === 'processes' && (
+              <ProcessInspector
+                workspace={workspace}
+                subTab={processSubTab}
+                selectedPid={selectedPid}
+                filterExecId={selectedExecId}
+                onSubTabChange={(sub) =>
+                  updateUiState({ processSubTab: sub }, 'push')
+                }
+                onSelectPid={(pid, openProcTab = true) =>
+                  updateUiState(
+                    {
+                      pid,
+                      ...(openProcTab && pid !== null ? { processSubTab: 'proc' as const } : {}),
+                    },
+                    'push'
+                  )
+                }
+                onClearExecFilter={() => updateUiState({ execId: null }, 'replace')}
+                onInspectExec={(id, stream = 'live') => {
+                  updateUiState({ execId: id, tab: 'terminal', stream }, 'push');
                 }}
                 onInspectGraph={(gid) => {
                   updateUiState({ graphId: gid, opId: null, tab: 'graph' }, 'push');

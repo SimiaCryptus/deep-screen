@@ -15,8 +15,8 @@ use axum::{
 use dscr_chat::{discover_providers, list_provider_models, run_chat_turn};
 use dscr_core::{
     new_id, new_secret_token, AttachContinuationRequest, BulkSubmitGraphRequest, DscrError,
-    LogStream, PolicyEffect, PollEventsRequest, Principal, RequestPreauthorizationRequest,
-    SubmitOperationRequest,
+    LogStream, LsofQuery, PolicyEffect, PollEventsRequest, Principal, PsQuery,
+    RequestPreauthorizationRequest, SubmitOperationRequest, TopQuery, WrapperDefinition,
 };
 use dscr_graph::Engine;
 use dscr_mcp::handle_jsonrpc;
@@ -123,7 +123,22 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/executions/{id}/input", post(send_input))
         .route("/api/v1/executions/{id}/control", post(control_execution))
         .route("/api/v1/executions/{id}/logs", get(get_logs))
+        .route("/api/v1/executions/{id}/trace", get(get_trace))
+        .route("/api/v1/executions/{id}/pids", get(get_execution_pids))
+        .route("/api/v1/executions/{id}/proc", get(get_execution_proc))
+        .route("/api/v1/executions/{id}/lsof", get(get_execution_lsof))
         .route("/api/v1/executions/{id}/attach", get(ws_attach))
+        .route("/api/v1/proc/{pid}", get(get_proc_pid))
+        .route("/api/v1/ps", get(get_ps))
+        .route("/api/v1/top", get(get_top))
+        .route("/api/v1/lsof", get(get_lsof))
+        .route("/api/v1/traces", get(list_traces))
+        .route("/api/v1/wrappers", get(list_wrappers).post(upsert_wrapper))
+        .route("/api/v1/wrappers/reset", post(reset_wrappers))
+        .route(
+            "/api/v1/wrappers/{id}",
+            get(get_wrapper).put(update_wrapper).delete(delete_wrapper),
+        )
         .route("/api/v1/events/poll", post(poll_events))
         .route("/api/v1/events/stream", get(sse_events))
         .route("/api/v1/approvals", get(list_approvals))
@@ -1162,6 +1177,339 @@ async fn get_logs(
     }
 }
 
+#[derive(Deserialize)]
+struct TraceQuery {
+    offset: Option<u64>,
+    limit: Option<usize>,
+    tail_bytes: Option<usize>,
+    download: Option<bool>,
+}
+
+async fn get_trace(
+    headers: HeaderMap,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<TraceQuery>,
+) -> Response {
+    let principal = match resolve_api_principal(&headers, &state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let (exec, _op) = match state.engine.get_execution_for_principal(&principal, &id) {
+        Ok(pair) => pair,
+        Err(e) => return map_err(e),
+    };
+    let res = if let Some(off) = q.offset {
+        state
+            .engine
+            .store
+            .logs()
+            .read_range(&id, LogStream::Trace, off, q.limit.unwrap_or(131072))
+    } else if q.download.unwrap_or(false) {
+        state
+            .engine
+            .store
+            .logs()
+            .read_range(&id, LogStream::Trace, 0, q.limit.unwrap_or(4 * 1024 * 1024))
+    } else {
+        state
+            .engine
+            .store
+            .logs()
+            .read_tail(&id, LogStream::Trace, q.tail_bytes.unwrap_or(131072))
+    };
+    match res {
+        Ok(chunk) => {
+            if q.download.unwrap_or(false) {
+                let mut resp = (StatusCode::OK, chunk.data).into_response();
+                resp.headers_mut().insert(
+                    header::CONTENT_TYPE,
+                    header::HeaderValue::from_static("text/plain; charset=utf-8"),
+                );
+                if let Ok(cd) = header::HeaderValue::from_str(&format!(
+                    "attachment; filename=\"{id}.trace.log\""
+                )) {
+                    resp.headers_mut().insert(header::CONTENT_DISPOSITION, cd);
+                }
+                return resp;
+            }
+            Json(json!({
+                "exec_id": id,
+                "op_id": exec.op_id,
+                "wrapper_id": exec.wrapper_id,
+                "has_trace": exec.wrapper_id.is_some() || chunk.total_bytes > 0,
+                "offset": chunk.offset,
+                "next_offset": chunk.next_offset,
+                "total_bytes": chunk.total_bytes,
+                "text": String::from_utf8_lossy(&chunk.data),
+            }))
+            .into_response()
+        }
+        Err(e) => map_err(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct ListTracesQuery {
+    workspace: Option<String>,
+    wrapper_id: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn list_traces(
+    headers: HeaderMap,
+    State(state): State<AppState>,
+    Query(q): Query<ListTracesQuery>,
+) -> Response {
+    let principal = match resolve_api_principal(&headers, &state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let limit = q.limit.unwrap_or(50).clamp(1, 200);
+    match state
+        .engine
+        .store
+        .list_traces(q.workspace.as_deref(), q.wrapper_id.as_deref(), limit)
+    {
+        Ok(traces) => {
+            let filtered: Vec<_> = traces
+                .into_iter()
+                .filter(|t| principal.can_access(&t.created_by))
+                .collect();
+            Json(json!({ "traces": filtered })).into_response()
+        }
+        Err(e) => map_err(e),
+    }
+}
+
+async fn list_wrappers(headers: HeaderMap, State(state): State<AppState>) -> Response {
+    if let Err(r) = resolve_api_principal(&headers, &state) {
+        return r;
+    }
+    Json(json!({ "wrappers": state.engine.wrappers().list() })).into_response()
+}
+
+async fn get_wrapper(
+    headers: HeaderMap,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(r) = resolve_api_principal(&headers, &state) {
+        return r;
+    }
+    match state.engine.wrappers().get_status(&id) {
+        Some(w) => Json(json!({ "wrapper": w })).into_response(),
+        None => map_err(DscrError::NotFound(format!("wrapper '{id}'"))),
+    }
+}
+
+async fn upsert_wrapper(
+    headers: HeaderMap,
+    State(state): State<AppState>,
+    Json(def): Json<WrapperDefinition>,
+) -> Response {
+    if let Err(r) = check_loopback_host(&headers) {
+        return r;
+    }
+    if let Err(r) = require_human_principal(&headers, &state) {
+        return r;
+    }
+    match state.engine.wrappers().upsert(def, true) {
+        Ok(w) => (StatusCode::CREATED, Json(json!({ "wrapper": w }))).into_response(),
+        Err(e) => map_err(e),
+    }
+}
+
+async fn update_wrapper(
+    headers: HeaderMap,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(mut def): Json<WrapperDefinition>,
+) -> Response {
+    if let Err(r) = check_loopback_host(&headers) {
+        return r;
+    }
+    if let Err(r) = require_human_principal(&headers, &state) {
+        return r;
+    }
+    def.id = id;
+    match state.engine.wrappers().upsert(def, true) {
+        Ok(w) => Json(json!({ "wrapper": w })).into_response(),
+        Err(e) => map_err(e),
+    }
+}
+
+async fn delete_wrapper(
+    headers: HeaderMap,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(r) = check_loopback_host(&headers) {
+        return r;
+    }
+    if let Err(r) = require_human_principal(&headers, &state) {
+        return r;
+    }
+    match state.engine.wrappers().remove(&id, true) {
+        Ok(true) => Json(json!({ "ok": true, "deleted": id })).into_response(),
+        Ok(false) => map_err(DscrError::NotFound(format!("wrapper '{id}'"))),
+        Err(e) => map_err(e),
+    }
+}
+
+async fn reset_wrappers(headers: HeaderMap, State(state): State<AppState>) -> Response {
+    if let Err(r) = check_loopback_host(&headers) {
+        return r;
+    }
+    if let Err(r) = require_human_principal(&headers, &state) {
+        return r;
+    }
+    match state.engine.wrappers().reset_defaults(true) {
+        Ok(wrappers) => Json(json!({ "wrappers": wrappers })).into_response(),
+        Err(e) => map_err(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct ProcQuery {
+    include_env: Option<bool>,
+}
+
+async fn get_proc_pid(
+    headers: HeaderMap,
+    State(state): State<AppState>,
+    Path(pid): Path<u32>,
+    Query(q): Query<ProcQuery>,
+) -> Response {
+    let principal = match resolve_api_principal(&headers, &state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let eng = state.engine.clone();
+    let include_env = q.include_env.unwrap_or(false);
+    match tokio::task::spawn_blocking(move || eng.inspect_proc(&principal, pid, include_env)).await
+    {
+        Ok(Ok(snap)) => Json(snap).into_response(),
+        Ok(Err(e)) => map_err(e),
+        Err(e) => map_err(DscrError::Internal(e.to_string())),
+    }
+}
+
+async fn get_execution_pids(
+    headers: HeaderMap,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    let principal = match resolve_api_principal(&headers, &state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let eng = state.engine.clone();
+    let eid = id.clone();
+    match tokio::task::spawn_blocking(move || eng.get_execution_pids(&principal, &eid)).await {
+        Ok(Ok(pids)) => Json(json!({ "exec_id": id, "pids": pids })).into_response(),
+        Ok(Err(e)) => map_err(e),
+        Err(e) => map_err(DscrError::Internal(e.to_string())),
+    }
+}
+
+async fn get_execution_proc(
+    headers: HeaderMap,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<ProcQuery>,
+) -> Response {
+    let principal = match resolve_api_principal(&headers, &state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let eng = state.engine.clone();
+    let eid = id.clone();
+    let include_env = q.include_env.unwrap_or(false);
+    match tokio::task::spawn_blocking(move || {
+        eng.inspect_execution_proc(&principal, &eid, include_env)
+    })
+    .await
+    {
+        Ok(Ok(processes)) => Json(json!({ "exec_id": id, "processes": processes })).into_response(),
+        Ok(Err(e)) => map_err(e),
+        Err(e) => map_err(DscrError::Internal(e.to_string())),
+    }
+}
+
+async fn get_execution_lsof(
+    headers: HeaderMap,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(mut q): Query<LsofQuery>,
+) -> Response {
+    let principal = match resolve_api_principal(&headers, &state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if let Err(e) = state.engine.get_execution_for_principal(&principal, &id) {
+        return map_err(e);
+    }
+    q.exec_id = Some(id);
+    let eng = state.engine.clone();
+    match tokio::task::spawn_blocking(move || eng.query_lsof(&principal, &q)).await {
+        Ok(Ok(resp)) => Json(resp).into_response(),
+        Ok(Err(e)) => map_err(e),
+        Err(e) => map_err(DscrError::Internal(e.to_string())),
+    }
+}
+
+async fn get_ps(
+    headers: HeaderMap,
+    State(state): State<AppState>,
+    Query(q): Query<PsQuery>,
+) -> Response {
+    let principal = match resolve_api_principal(&headers, &state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let eng = state.engine.clone();
+    match tokio::task::spawn_blocking(move || eng.query_ps(&principal, &q)).await {
+        Ok(Ok(resp)) => Json(resp).into_response(),
+        Ok(Err(e)) => map_err(e),
+        Err(e) => map_err(DscrError::Internal(e.to_string())),
+    }
+}
+
+async fn get_top(
+    headers: HeaderMap,
+    State(state): State<AppState>,
+    Query(q): Query<TopQuery>,
+) -> Response {
+    let principal = match resolve_api_principal(&headers, &state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let eng = state.engine.clone();
+    match tokio::task::spawn_blocking(move || eng.query_top(&principal, &q)).await {
+        Ok(Ok(resp)) => Json(resp).into_response(),
+        Ok(Err(e)) => map_err(e),
+        Err(e) => map_err(DscrError::Internal(e.to_string())),
+    }
+}
+
+async fn get_lsof(
+    headers: HeaderMap,
+    State(state): State<AppState>,
+    Query(q): Query<LsofQuery>,
+) -> Response {
+    let principal = match resolve_api_principal(&headers, &state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let eng = state.engine.clone();
+    match tokio::task::spawn_blocking(move || eng.query_lsof(&principal, &q)).await {
+        Ok(Ok(resp)) => Json(resp).into_response(),
+        Ok(Err(e)) => map_err(e),
+        Err(e) => map_err(DscrError::Internal(e.to_string())),
+    }
+}
+
 async fn ws_attach(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
@@ -1411,6 +1759,8 @@ struct DecideBody {
     note: Option<String>,
     #[serde(default)]
     save_rule: bool,
+    #[serde(default)]
+    require_wrapper: Option<String>,
 }
 
 async fn decide_approval(
@@ -1435,10 +1785,14 @@ async fn decide_approval(
         )
             .into_response();
     }
-    match state
-        .engine
-        .decide_approval(&principal, &id, body.approve, body.note, body.save_rule)
-    {
+    match state.engine.decide_approval(
+        &principal,
+        &id,
+        body.approve,
+        body.note,
+        body.save_rule,
+        body.require_wrapper,
+    ) {
         Ok(apr) => Json(apr).into_response(),
         Err(e) => map_err(e),
     }
@@ -1506,6 +1860,10 @@ struct AddPolicyRuleBody {
     #[serde(default)]
     interactive: Option<bool>,
     #[serde(default)]
+    require_wrapper: Option<String>,
+    #[serde(default)]
+    require_wrapper_args: Vec<String>,
+    #[serde(default)]
     reason: Option<String>,
 }
 
@@ -1531,6 +1889,11 @@ async fn add_policy_rule(
         command_prefix: body.command_prefix,
         command_regex: body.command_regex.filter(|s| !s.trim().is_empty()),
         interactive: body.interactive,
+        require_wrapper: body
+            .require_wrapper
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        require_wrapper_args: body.require_wrapper_args,
         reason: body.reason.filter(|s| !s.trim().is_empty()),
     };
     match state.engine.policy.add_rule(rule.clone(), true) {
@@ -1559,6 +1922,11 @@ async fn update_policy_rule(
         command_prefix: body.command_prefix,
         command_regex: body.command_regex.filter(|s| !s.trim().is_empty()),
         interactive: body.interactive,
+        require_wrapper: body
+            .require_wrapper
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        require_wrapper_args: body.require_wrapper_args,
         reason: body.reason.filter(|s| !s.trim().is_empty()),
     };
     match state.engine.policy.update_rule(&id, rule.clone(), true) {
@@ -1667,6 +2035,8 @@ async fn create_policy_request(
 struct DecidePolicyRequestBody {
     approve: bool,
     note: Option<String>,
+    #[serde(default)]
+    require_wrapper: Option<String>,
 }
 
 async fn decide_policy_request(
@@ -1682,10 +2052,13 @@ async fn decide_policy_request(
         Ok(p) => p,
         Err(r) => return r,
     };
-    match state
-        .engine
-        .decide_policy_request(&principal, &id, body.approve, body.note)
-    {
+    match state.engine.decide_policy_request(
+        &principal,
+        &id,
+        body.approve,
+        body.note,
+        body.require_wrapper,
+    ) {
         Ok(updated) => Json(updated).into_response(),
         Err(e) => map_err(e),
     }
@@ -1708,6 +2081,8 @@ struct PreauthRuleSpec {
     command_prefix: Vec<String>,
     #[serde(default)]
     workspaces: Vec<String>,
+    #[serde(default)]
+    require_wrapper: Option<String>,
     #[serde(default)]
     reason: Option<String>,
 }
@@ -1773,6 +2148,11 @@ async fn create_token(
             command_prefix: vec![prefix],
             command_regex: None,
             interactive: None,
+            require_wrapper: pre
+                .require_wrapper
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            require_wrapper_args: vec![],
             reason: pre.reason.filter(|s| !s.trim().is_empty()).or_else(|| {
                 Some(format!(
                     "Preauthorized for {} by {}",
@@ -3196,5 +3576,720 @@ mod tests {
             .unwrap();
         assert_eq!(graphs_list["graphs"][0]["graph_id"], "cbuild_test_run_1");
         assert_eq!(graphs_list["graphs"][0]["counts"]["succeeded"], 2);
+    }
+
+    #[tokio::test]
+    async fn wrappers_crud_and_separate_trace_capture() {
+        let (base, human_tok, _otp, _engine) = spawn_test_server().await;
+        let client = reqwest::Client::new();
+
+        // 1. Default wrappers include strace, perf_trace, bpftrace, and jai modes
+        let list_resp: Value = client
+            .get(format!("{base}/api/v1/wrappers"))
+            .header(HUMAN_TOKEN_HEADER, &human_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let default_ids: Vec<&str> = list_resp["wrappers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|w| w["id"].as_str())
+            .collect();
+        assert_eq!(
+            default_ids,
+            vec!["strace", "perf_trace", "bpftrace", "jai", "jai_strict", "jai_bare"]
+        );
+
+        // 2. Register a custom portable tracer wrapper that writes trace output separately to {trace_file}
+        let add_resp = client
+            .post(format!("{base}/api/v1/wrappers"))
+            .header(HUMAN_TOKEN_HEADER, &human_tok)
+            .json(&json!({
+                "id": "mock_tracer",
+                "name": "Mock Tracer",
+                "description": "Portable test tracer writing to {trace_file}",
+                "binary": "/bin/sh",
+                "args": [
+                    "-c",
+                    "trace=\"$1\"; tag=\"$2\"; shift 2; printf 'TRACE[%s]: %s\\n' \"$tag\" \"$*\" > \"$trace\"; exec \"$@\"",
+                    "mock_tracer",
+                    "{trace_file}",
+                    "{extra_args}",
+                    "{command}"
+                ],
+                "default_extra_args": ["default-tag"],
+                "mode": "wrap",
+                "output_mode": "file",
+                "enabled": true,
+                "allow_extra_args": true,
+                "supports_interactive": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(add_resp.status(), reqwest::StatusCode::CREATED);
+
+        // 3. Submit an operation wrapped with mock_tracer
+        let submit_resp = client
+            .post(format!("{base}/api/v1/operations"))
+            .header(HUMAN_TOKEN_HEADER, &human_tok)
+            .json(&json!({
+                "command": ["echo", "clean-stdout-only"],
+                "cwd": "/tmp",
+                "workspace": "/tmp",
+                "wrapper": { "id": "mock_tracer", "args": ["syscall-test"] },
+                "intent": { "summary": "Verify separate trace capture" }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(submit_resp.status(), reqwest::StatusCode::CREATED);
+        let submit_json: Value = submit_resp.json().await.unwrap();
+        let op_id = submit_json["operation"]["id"].as_str().unwrap().to_string();
+
+        // 4. Wait for completion
+        let mut exec_id = String::new();
+        for _ in 0..60 {
+            let op_resp: Value = client
+                .get(format!("{base}/api/v1/operations/{op_id}"))
+                .header(HUMAN_TOKEN_HEADER, &human_tok)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if op_resp["operation"]["state"] == "succeeded" {
+                let ex = &op_resp["executions"][0];
+                exec_id = ex["id"].as_str().unwrap().to_string();
+                assert_eq!(ex["wrapper_id"], "mock_tracer");
+                assert!(ex["trace_bytes"].as_u64().unwrap() > 0);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(!exec_id.is_empty(), "operation did not settle in time");
+
+        // 5. Stdout is completely clean (unpolluted by trace output)
+        let stdout_resp: Value = client
+            .get(format!("{base}/api/v1/executions/{exec_id}/logs?stream=stdout"))
+            .header(HUMAN_TOKEN_HEADER, &human_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let stdout_text = stdout_resp["text"].as_str().unwrap();
+        assert!(stdout_text.contains("clean-stdout-only"));
+        assert!(!stdout_text.contains("TRACE["));
+
+        // 6. Trace endpoint & logs?stream=trace both return the captured trace
+        let trace_resp: Value = client
+            .get(format!("{base}/api/v1/executions/{exec_id}/trace"))
+            .header(HUMAN_TOKEN_HEADER, &human_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(trace_resp["has_trace"], true);
+        assert_eq!(trace_resp["wrapper_id"], "mock_tracer");
+        assert!(trace_resp["total_bytes"].as_u64().unwrap() > 0);
+        let trace_text = trace_resp["text"].as_str().unwrap();
+        assert!(trace_text.contains("TRACE[syscall-test]: echo clean-stdout-only"));
+
+        let logs_trace_resp: Value = client
+            .get(format!("{base}/api/v1/executions/{exec_id}/logs?stream=trace"))
+            .header(HUMAN_TOKEN_HEADER, &human_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(logs_trace_resp["text"], trace_resp["text"]);
+
+        // 7. /api/v1/traces lists the execution
+        let traces_list: Value = client
+            .get(format!("{base}/api/v1/traces?wrapper_id=mock_tracer"))
+            .header(HUMAN_TOKEN_HEADER, &human_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let traces = traces_list["traces"].as_array().unwrap();
+        assert_eq!(traces.len(), 1);
+        assert_eq!(traces[0]["exec_id"], exec_id);
+        assert_eq!(traces[0]["wrapper_id"], "mock_tracer");
+        assert!(traces[0]["trace_bytes"].as_u64().unwrap() > 0);
+
+        // 8. Delete custom wrapper and reset defaults
+        let del_resp = client
+            .delete(format!("{base}/api/v1/wrappers/mock_tracer"))
+            .header(HUMAN_TOKEN_HEADER, &human_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del_resp.status(), reqwest::StatusCode::OK);
+
+        let reset_resp: Value = client
+            .post(format!("{base}/api/v1/wrappers/reset"))
+            .header(HUMAN_TOKEN_HEADER, &human_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(reset_resp["wrappers"].as_array().unwrap().len(), 6);
+    }
+
+    #[tokio::test]
+    async fn proc_ps_top_lsof_and_pid_tracking_correlate_datasets() {
+        let (base, human_tok, _otp, _engine) = spawn_test_server().await;
+        let client = reqwest::Client::new();
+
+        // 1. Launch a supervised process that spawns a child process and holds a secret env var
+        let submit_resp = client
+            .post(format!("{base}/api/v1/operations"))
+            .header(HUMAN_TOKEN_HEADER, &human_tok)
+            .json(&json!({
+                "command": ["/bin/sh", "-c", "sleep 10 & wait"],
+                "cwd": "/tmp",
+                "workspace": "/tmp",
+                "env_overrides": { "DEMO_SECRET_KEY": "top-secret-value-123", "VISIBLE_TAG": "ok" },
+                "intent": { "summary": "Long-lived process with child for PID correlation test" }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(submit_resp.status(), reqwest::StatusCode::CREATED);
+        let submit_json: Value = submit_resp.json().await.unwrap();
+        let op_id = submit_json["operation"]["id"].as_str().unwrap().to_string();
+
+        // Wait until execution is running and has spawned its child
+        let mut exec_id = String::new();
+        let mut root_pid = 0u32;
+        for _ in 0..40 {
+            let op_resp: Value = client
+                .get(format!("{base}/api/v1/operations/{op_id}"))
+                .header(HUMAN_TOKEN_HEADER, &human_tok)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if let Some(ex) = op_resp["executions"].as_array().and_then(|a| a.first()) {
+                if let Some(pid) = ex["pid"].as_u64() {
+                    exec_id = ex["id"].as_str().unwrap().to_string();
+                    root_pid = pid as u32;
+                    let pids_resp: Value = client
+                        .get(format!("{base}/api/v1/executions/{exec_id}/pids"))
+                        .header(HUMAN_TOKEN_HEADER, &human_tok)
+                        .send()
+                        .await
+                        .unwrap()
+                        .json()
+                        .await
+                        .unwrap();
+                    if pids_resp["pids"].as_array().is_some_and(|a| a.len() >= 2) {
+                        break;
+                    }
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(!exec_id.is_empty() && root_pid > 0);
+
+        // 2. Verify /executions/{id}/pids tracks root + child PIDs
+        let pids_resp: Value = client
+            .get(format!("{base}/api/v1/executions/{exec_id}/pids"))
+            .header(HUMAN_TOKEN_HEADER, &human_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let pids = pids_resp["pids"].as_array().unwrap();
+        assert!(pids.iter().any(|p| p["pid"] == root_pid && p["role"] == "root" && p["alive"] == true));
+        assert!(pids.iter().any(|p| p["role"] == "child" && p["alive"] == true));
+
+        // 3. Verify /api/v1/proc/{pid}?include_env=true returns /proc data with redacted secret & attribution
+        let proc_resp: Value = client
+            .get(format!("{base}/api/v1/proc/{root_pid}?include_env=true"))
+            .header(HUMAN_TOKEN_HEADER, &human_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(proc_resp["pid"], root_pid);
+        assert_eq!(proc_resp["attribution"]["managed"], true);
+        assert_eq!(proc_resp["attribution"]["exec_id"], exec_id);
+        assert_eq!(proc_resp["attribution"]["op_id"], op_id);
+        assert!(proc_resp["environ"]["DEMO_SECRET_KEY"]
+            .as_str()
+            .unwrap()
+            .starts_with("[REDACTED:sha256:"));
+        assert_eq!(proc_resp["environ"]["VISIBLE_TAG"], "ok");
+
+        // 4. Verify /api/v1/ps correlates both root and child PIDs to exec_id
+        let ps_resp: Value = client
+            .get(format!("{base}/api/v1/ps?exec_id={exec_id}&supervised_only=true"))
+            .header(HUMAN_TOKEN_HEADER, &human_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let ps_procs = ps_resp["processes"].as_array().unwrap();
+        assert!(ps_procs.len() >= 2);
+        assert!(ps_procs.iter().all(|p| p["attribution"]["exec_id"] == exec_id));
+
+        // 5. Verify /api/v1/top returns host summary + correlated supervised processes
+        let top_resp: Value = client
+            .get(format!("{base}/api/v1/top?exec_id={exec_id}&sample_ms=50&sort_by=cpu"))
+            .header(HUMAN_TOKEN_HEADER, &human_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(top_resp["system"]["cpu_count"].as_u64().unwrap() >= 1);
+        assert!(top_resp["system"]["total_memory_bytes"].as_u64().unwrap() > 0);
+        assert!(!top_resp["processes"].as_array().unwrap().is_empty());
+
+        // 6. Verify /api/v1/lsof and /api/v1/executions/{id}/lsof return open fds with attribution
+        let lsof_resp: Value = client
+            .get(format!("{base}/api/v1/executions/{exec_id}/lsof"))
+            .header(HUMAN_TOKEN_HEADER, &human_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let lsof_entries = lsof_resp["entries"].as_array().unwrap();
+        assert!(!lsof_entries.is_empty());
+        assert!(lsof_entries.iter().all(|e| e["attribution"]["exec_id"] == exec_id));
+
+        // 7. Cancel operation and confirm tracked PIDs are marked dead
+        let cancel_resp = client
+            .delete(format!("{base}/api/v1/operations/{op_id}"))
+            .header(HUMAN_TOKEN_HEADER, &human_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cancel_resp.status(), reqwest::StatusCode::OK);
+
+        for _ in 0..40 {
+            let pids_after: Value = client
+                .get(format!("{base}/api/v1/executions/{exec_id}/pids"))
+                .header(HUMAN_TOKEN_HEADER, &human_tok)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if pids_after["pids"]
+                .as_array()
+                .is_some_and(|a| a.iter().all(|p| p["alive"] == false))
+            {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("expected tracked PIDs to be marked dead after cancellation");
+    }
+
+    #[tokio::test]
+    async fn agent_principal_proc_ps_top_lsof_isolation_and_unmanaged_visibility() {
+        let (base, human_tok, _otp, engine) = spawn_test_server().await;
+        let client = reqwest::Client::new();
+
+        // Mint tokens for two distinct agent principals
+        let agent_a = Principal::agent("agent-a", Some("sess_a".into()));
+        let tok_a = new_secret_token("dscr_tok");
+        engine.store.store_token(&tok_a, &agent_a).unwrap();
+
+        let agent_b = Principal::agent("agent-b", Some("sess_b".into()));
+        let tok_b = new_secret_token("dscr_tok");
+        engine.store.store_token(&tok_b, &agent_b).unwrap();
+
+        // Preauthorize `sleep` for agent-a so it runs immediately
+        engine
+            .policy
+            .add_rule(
+                PolicyRule {
+                    id: "allow-agent-a-sleep".into(),
+                    effect: PolicyEffect::Allow,
+                    principals: vec![agent_a.id.clone()],
+                    workspaces: vec!["/tmp".into()],
+                    command_prefix: vec![vec!["sleep".into()]],
+                    command_regex: None,
+                    interactive: None,
+                    require_wrapper: None,
+                    require_wrapper_args: vec![],
+                    reason: Some("test rule".into()),
+                },
+                false,
+            )
+            .unwrap();
+
+        // 1. Human launches a managed execution
+        let h_sub: Value = client
+            .post(format!("{base}/api/v1/operations"))
+            .header(HUMAN_TOKEN_HEADER, &human_tok)
+            .json(&json!({
+                "command": ["sleep", "10"],
+                "cwd": "/tmp",
+                "workspace": "/tmp",
+                "intent": { "summary": "Human managed sleep" }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let h_op_id = h_sub["operation"]["id"].as_str().unwrap().to_string();
+
+        // 2. Agent A launches its own managed execution with a secret env var
+        let a_sub: Value = client
+            .post(format!("{base}/api/v1/operations"))
+            .header(header::AUTHORIZATION, format!("Bearer {tok_a}"))
+            .json(&json!({
+                "command": ["sleep", "10"],
+                "cwd": "/tmp",
+                "workspace": "/tmp",
+                "env_overrides": { "AGENT_SECRET_TOKEN": "secret-val-xyz", "TAG": "a" },
+                "intent": { "summary": "Agent A managed sleep" }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let a_op_id = a_sub["operation"]["id"].as_str().unwrap().to_string();
+
+        // Wait until both PIDs are assigned
+        let mut h_pid = 0u32;
+        let mut a_pid = 0u32;
+        for _ in 0..40 {
+            if h_pid == 0 {
+                let r: Value = client
+                    .get(format!("{base}/api/v1/operations/{h_op_id}"))
+                    .header(HUMAN_TOKEN_HEADER, &human_tok)
+                    .send()
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                if let Some(p) = r["executions"][0]["pid"].as_u64() {
+                    h_pid = p as u32;
+                }
+            }
+            if a_pid == 0 {
+                let r: Value = client
+                    .get(format!("{base}/api/v1/operations/{a_op_id}"))
+                    .header(header::AUTHORIZATION, format!("Bearer {tok_a}"))
+                    .send()
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                if let Some(p) = r["executions"][0]["pid"].as_u64() {
+                    a_pid = p as u32;
+                }
+            }
+            if h_pid > 0 && a_pid > 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(h_pid > 0 && a_pid > 0);
+
+        let self_pid = std::process::id();
+
+        // 3. Agent B (owning NO executions) gets non-empty unmanaged host results in ps/top/lsof/proc
+        let b_ps: Value = client
+            .get(format!("{base}/api/v1/ps?limit=500"))
+            .header(header::AUTHORIZATION, format!("Bearer {tok_b}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let b_ps_procs = b_ps["processes"].as_array().unwrap();
+        assert!(!b_ps_procs.is_empty());
+        // Other principals' managed PIDs MUST NOT appear in Agent B's ps
+        assert!(!b_ps_procs.iter().any(|p| p["pid"] == h_pid || p["pid"] == a_pid));
+
+        let b_top: Value = client
+            .get(format!("{base}/api/v1/top?limit=10&sample_ms=0"))
+            .header(header::AUTHORIZATION, format!("Bearer {tok_b}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(b_top["system"]["process_count"].as_u64().unwrap() > 0);
+        assert!(!b_top["processes"].as_array().unwrap().is_empty());
+
+        let b_lsof: Value = client
+            .get(format!("{base}/api/v1/lsof?pid={self_pid}&limit=10"))
+            .header(header::AUTHORIZATION, format!("Bearer {tok_b}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(b_lsof["total"].as_u64().unwrap() > 0);
+
+        // Agent B can inspect unmanaged PID without environ
+        let b_proc_ok = client
+            .get(format!("{base}/api/v1/proc/{self_pid}"))
+            .header(header::AUTHORIZATION, format!("Bearer {tok_b}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(b_proc_ok.status(), reqwest::StatusCode::OK);
+
+        // Agent B CANNOT read environ of unmanaged PID
+        let b_proc_env_denied = client
+            .get(format!("{base}/api/v1/proc/{self_pid}?include_env=true"))
+            .header(header::AUTHORIZATION, format!("Bearer {tok_b}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(b_proc_env_denied.status(), reqwest::StatusCode::FORBIDDEN);
+
+        // Agent B CANNOT inspect Human's or Agent A's managed PIDs
+        for protected_pid in [h_pid, a_pid] {
+            let denied_proc = client
+                .get(format!("{base}/api/v1/proc/{protected_pid}"))
+                .header(header::AUTHORIZATION, format!("Bearer {tok_b}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(denied_proc.status(), reqwest::StatusCode::FORBIDDEN);
+
+            let denied_lsof = client
+                .get(format!("{base}/api/v1/lsof?pid={protected_pid}"))
+                .header(header::AUTHORIZATION, format!("Bearer {tok_b}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(denied_lsof.status(), reqwest::StatusCode::FORBIDDEN);
+        }
+
+        // 4. Agent A CAN inspect its OWN managed PID with include_env=true (redacted)
+        let a_own_proc = client
+            .get(format!("{base}/api/v1/proc/{a_pid}?include_env=true"))
+            .header(header::AUTHORIZATION, format!("Bearer {tok_a}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(a_own_proc.status(), reqwest::StatusCode::OK);
+        let a_own_json: Value = a_own_proc.json().await.unwrap();
+        assert_eq!(a_own_json["attribution"]["managed"], true);
+        assert!(a_own_json["environ"]["AGENT_SECRET_TOKEN"]
+            .as_str()
+            .unwrap()
+            .starts_with("[REDACTED:sha256:"));
+        assert_eq!(a_own_json["environ"]["TAG"], "a");
+
+        // Cleanup
+        let _ = client
+            .delete(format!("{base}/api/v1/operations/{h_op_id}"))
+            .header(HUMAN_TOKEN_HEADER, &human_tok)
+            .send()
+            .await;
+        let _ = client
+            .delete(format!("{base}/api/v1/operations/{a_op_id}"))
+            .header(HUMAN_TOKEN_HEADER, &human_tok)
+            .send()
+            .await;
+    }
+
+    #[tokio::test]
+    async fn preauth_rule_enforces_required_wrapper_and_composes_with_tracer() {
+        let (base, human_tok, _otp, engine) = spawn_test_server().await;
+        let client = reqwest::Client::new();
+
+        // 1. Register a mock tracer wrapper (file output) and a mock sandbox wrapper (none output)
+        let add_tracer = client
+            .post(format!("{base}/api/v1/wrappers"))
+            .header(HUMAN_TOKEN_HEADER, &human_tok)
+            .json(&json!({
+                "id": "mock_tracer",
+                "name": "Mock Tracer",
+                "binary": "/bin/sh",
+                "args": [
+                    "-c",
+                    "trace=\"$1\"; shift; printf 'TRACED: %s\\n' \"$*\" > \"$trace\"; exec \"$@\"",
+                    "mock_tracer",
+                    "{trace_file}",
+                    "{command}"
+                ],
+                "mode": "wrap",
+                "output_mode": "file",
+                "enabled": true,
+                "allow_extra_args": true,
+                "supports_interactive": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(add_tracer.status(), reqwest::StatusCode::CREATED);
+
+        let add_sandbox = client
+            .post(format!("{base}/api/v1/wrappers"))
+            .header(HUMAN_TOKEN_HEADER, &human_tok)
+            .json(&json!({
+                "id": "mock_sandbox",
+                "name": "Mock Sandbox",
+                "binary": "/bin/sh",
+                "args": [
+                    "-c",
+                    "export SANDBOXED_BY=mock_sandbox; exec \"$@\"",
+                    "mock_sandbox",
+                    "{command}"
+                ],
+                "mode": "wrap",
+                "output_mode": "none",
+                "enabled": true,
+                "allow_extra_args": true,
+                "supports_interactive": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(add_sandbox.status(), reqwest::StatusCode::CREATED);
+
+        // 2. Mint an agent token with a preauthorization rule requiring `mock_sandbox`
+        let tok_resp: Value = client
+            .post(format!("{base}/api/v1/tokens"))
+            .header(HUMAN_TOKEN_HEADER, &human_tok)
+            .json(&json!({
+                "agent_platform": "sandboxed-agent",
+                "label": "Sandboxed Agent",
+                "preauthorizations": [
+                    {
+                        "command_prefix": ["/bin/sh", "-c"],
+                        "workspaces": ["/tmp"],
+                        "require_wrapper": "mock_sandbox",
+                        "reason": "Require sandbox wrapper automatically"
+                    }
+                ]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let agent_tok = tok_resp["token"].as_str().unwrap().to_string();
+        assert_eq!(tok_resp["rules_created"][0]["require_wrapper"], "mock_sandbox");
+
+        // Also remove the default `ask-shell-invocations` rule so our Allow rule wins cleanly
+        let _ = engine.policy.remove_rule("ask-shell-invocations", false);
+
+        // 3. Agent submits command requesting ONLY `mock_tracer` (not `mock_sandbox`)
+        let sub_resp = client
+            .post(format!("{base}/api/v1/operations"))
+            .header(header::AUTHORIZATION, format!("Bearer {agent_tok}"))
+            .json(&json!({
+                "command": ["/bin/sh", "-c", "printf 'ENV=%s\\n' \"$SANDBOXED_BY\""],
+                "cwd": "/tmp",
+                "workspace": "/tmp",
+                "wrappers": [{ "id": "mock_tracer" }],
+                "intent": { "summary": "Test composable tracer + auto-enforced sandbox" }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(sub_resp.status(), reqwest::StatusCode::CREATED);
+        let sub_json: Value = sub_resp.json().await.unwrap();
+        let op_id = sub_json["operation"]["id"].as_str().unwrap().to_string();
+
+        // Both wrappers must be present on the operation spec!
+        let op_wrappers: Vec<&str> = sub_json["operation"]["spec"]["wrappers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|w| w["id"].as_str())
+            .collect();
+        assert_eq!(op_wrappers, vec!["mock_tracer", "mock_sandbox"]);
+
+        // 4. Wait for completion and verify BOTH wrappers ran!
+        let mut exec_id = String::new();
+        for _ in 0..60 {
+            let op_resp: Value = client
+                .get(format!("{base}/api/v1/operations/{op_id}"))
+                .header(header::AUTHORIZATION, format!("Bearer {agent_tok}"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if op_resp["operation"]["state"] == "succeeded" {
+                let ex = &op_resp["executions"][0];
+                exec_id = ex["id"].as_str().unwrap().to_string();
+                let ex_wids: Vec<&str> = ex["wrapper_ids"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect();
+                assert_eq!(ex_wids, vec!["mock_tracer", "mock_sandbox"]);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(!exec_id.is_empty(), "operation did not settle");
+
+        let stdout_resp: Value = client
+            .get(format!("{base}/api/v1/executions/{exec_id}/logs?stream=stdout"))
+            .header(header::AUTHORIZATION, format!("Bearer {agent_tok}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(stdout_resp["text"].as_str().unwrap().contains("ENV=mock_sandbox"));
+
+        let trace_resp: Value = client
+            .get(format!("{base}/api/v1/executions/{exec_id}/trace"))
+            .header(header::AUTHORIZATION, format!("Bearer {agent_tok}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(trace_resp["text"].as_str().unwrap().contains("TRACED:"));
     }
 }

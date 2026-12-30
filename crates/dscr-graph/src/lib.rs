@@ -1,14 +1,16 @@
 use dscr_core::{
-    new_id, now_ms, ApprovalRequest, ApprovalStatus, AttachContinuationRequest,
-    BulkSubmitGraphRequest, BulkSubmitGraphResponse, DependencyEdge, DependencySpec, DscrError,
-    DscrResult, EdgeCondition, EnvironmentSnapshot, Execution, ExecutionState, GraphSummary,
-    JoinMode, Operation, OperationSpec, OperationState, PolicyDecision, PolicyEffect,
-    PolicyRequest, PollEventsRequest, PollEventsResponse, PoolMetrics, PoolUsage, Principal,
-    RequestPreauthorizationRequest, SubmitOperationRequest,
+    merge_wrapper_requests, new_id, now_ms, ApprovalRequest, ApprovalStatus,
+    AttachContinuationRequest, BulkSubmitGraphRequest, BulkSubmitGraphResponse, DependencyEdge,
+    DependencySpec, DscrError, DscrResult, EdgeCondition, EnvironmentSnapshot, Execution,
+    ExecutionState, GraphSummary, JoinMode, LsofQuery, LsofResponse, Operation, OperationSpec,
+    OperationState, PolicyDecision, PolicyEffect, PolicyRequest, PollEventsRequest,
+    PollEventsResponse, PoolMetrics, PoolUsage, Principal, ProcSnapshot, PsQuery, PsResponse,
+    RequestPreauthorizationRequest, SubmitOperationRequest, TopQuery, TopResponse,
+    TrackedPidRecord, WrapperRequest,
 };
 use dscr_policy::{PolicyEngine, PolicyRule};
 use dscr_store::{map_edge, Store};
-use dscr_supervisor::{ExecutionOutcome, Supervisor};
+use dscr_supervisor::{ExecutionOutcome, Supervisor, WrapperRegistry};
 use rusqlite::{params, OptionalExtension};
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -171,7 +173,15 @@ pub struct SubmitResult {
 
 impl Engine {
     pub fn new(store: Arc<Store>, policy: Arc<PolicyEngine>) -> Arc<Self> {
-        let supervisor = Arc::new(Supervisor::new(store.clone()));
+        Self::with_wrappers(store, policy, Arc::new(WrapperRegistry::default()))
+    }
+
+    pub fn with_wrappers(
+        store: Arc<Store>,
+        policy: Arc<PolicyEngine>,
+        wrappers: Arc<WrapperRegistry>,
+    ) -> Arc<Self> {
+        let supervisor = Arc::new(Supervisor::with_wrappers(store.clone(), wrappers));
         let _ = supervisor.reconcile_on_startup();
         Arc::new(Self {
             store,
@@ -181,6 +191,89 @@ impl Engine {
             locks: Mutex::new(LockManager::new()),
             paused_graphs: Mutex::new(HashSet::new()),
         })
+    }
+
+    pub fn wrappers(&self) -> &Arc<WrapperRegistry> {
+        self.supervisor.wrappers()
+    }
+
+    fn normalize_and_enforce_wrappers(
+        &self,
+        requested: &[WrapperRequest],
+        single: Option<&WrapperRequest>,
+        required: Option<&WrapperRequest>,
+        interactive: bool,
+    ) -> DscrResult<Vec<WrapperRequest>> {
+        let merged = merge_wrapper_requests(requested, single);
+        let mut out: Vec<WrapperRequest> = Vec::with_capacity(merged.len() + 1);
+        for wreq in merged {
+            let def = self.supervisor.wrappers().resolve_request(&wreq, interactive)?;
+            if !out.iter().any(|existing| existing.id == def.id) {
+                out.push(WrapperRequest {
+                    id: def.id,
+                    args: wreq.args,
+                });
+            }
+        }
+        if let Some(req_w) = required {
+            let def = self.supervisor.wrappers().resolve_request(req_w, interactive)?;
+            if !out.iter().any(|existing| existing.id == def.id) {
+                out.push(WrapperRequest {
+                    id: def.id,
+                    args: req_w.args.clone(),
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn inspect_proc(
+        &self,
+        principal: &Principal,
+        pid: u32,
+        include_env: bool,
+    ) -> DscrResult<ProcSnapshot> {
+        self.supervisor
+            .inspect_proc(principal, pid, include_env, |env| {
+                self.policy.redact_env_map(env)
+            })
+    }
+
+    pub fn get_execution_pids(
+        &self,
+        principal: &Principal,
+        exec_id: &str,
+    ) -> DscrResult<Vec<TrackedPidRecord>> {
+        let _ = self.get_execution_for_principal(principal, exec_id)?;
+        self.supervisor.refresh_execution_pids(exec_id)
+    }
+
+    pub fn inspect_execution_proc(
+        &self,
+        principal: &Principal,
+        exec_id: &str,
+        include_env: bool,
+    ) -> DscrResult<Vec<ProcSnapshot>> {
+        let pids = self.get_execution_pids(principal, exec_id)?;
+        let mut out = Vec::new();
+        for rec in pids.into_iter().filter(|r| r.alive) {
+            if let Ok(snap) = self.inspect_proc(principal, rec.pid, include_env) {
+                out.push(snap);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn query_ps(&self, principal: &Principal, query: &PsQuery) -> DscrResult<PsResponse> {
+        self.supervisor.query_ps(principal, query)
+    }
+
+    pub fn query_top(&self, principal: &Principal, query: &TopQuery) -> DscrResult<TopResponse> {
+        self.supervisor.query_top(principal, query)
+    }
+
+    pub fn query_lsof(&self, principal: &Principal, query: &LsofQuery) -> DscrResult<LsofResponse> {
+        self.supervisor.query_lsof(principal, query)
     }
 
     pub fn inspect_environment(
@@ -410,6 +503,10 @@ impl Engine {
         let prefix_json = serde_json::to_string(&prefixes)
             .map_err(|e| DscrError::Storage(format!("serialize command_prefix: {e}")))?;
         let interactive_int: Option<i64> = req.interactive.map(|b| if b { 1 } else { 0 });
+        let require_wrapper = req
+            .require_wrapper
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
 
         let created = PolicyRequest {
             id: id.clone(),
@@ -418,6 +515,7 @@ impl Engine {
             command_prefix: prefixes.clone(),
             command_regex: command_regex.clone(),
             interactive: req.interactive,
+            require_wrapper: require_wrapper.clone(),
             reason: reason.clone(),
             status: ApprovalStatus::Pending,
             decided_by: None,
@@ -429,8 +527,8 @@ impl Engine {
 
         self.store.with_tx(|tx, emitted| {
             tx.execute(
-                "INSERT INTO policy_requests (id, requested_by, workspace, command_prefix_json, command_regex, interactive, reason, status, created_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8)",
+                "INSERT INTO policy_requests (id, requested_by, workspace, command_prefix_json, command_regex, interactive, require_wrapper, reason, status, created_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'pending', ?9)",
                 params![
                     id,
                     principal.id,
@@ -438,6 +536,7 @@ impl Engine {
                     prefix_json,
                     command_regex,
                     interactive_int,
+                    require_wrapper,
                     reason,
                     ts
                 ],
@@ -458,6 +557,7 @@ impl Engine {
                     "requested_by": principal.id,
                     "command_prefix": prefixes,
                     "command_regex": command_regex,
+                    "require_wrapper": require_wrapper,
                     "reason": reason,
                 }),
             )?;
@@ -473,6 +573,7 @@ impl Engine {
         request_id: &str,
         approve: bool,
         note: Option<String>,
+        require_wrapper_override: Option<String>,
     ) -> DscrResult<PolicyRequest> {
         if !principal.is_human() && !principal.has_scope("approve") {
             return Err(DscrError::Unauthorized(
@@ -480,6 +581,9 @@ impl Engine {
                     .into(),
             ));
         }
+        let cleaned_override = require_wrapper_override
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
 
         let updated = self.store.with_tx(|tx, emitted| {
             let existing = Store::get_policy_request_conn(tx, request_id)?;
@@ -495,6 +599,7 @@ impl Engine {
             } else {
                 ApprovalStatus::Rejected
             };
+            let effective_require_wrapper = cleaned_override.clone().or(existing.require_wrapper.clone());
             let applied_rule_id = if approve {
                 Some(format!(
                     "preauth-{}",
@@ -505,13 +610,14 @@ impl Engine {
             };
 
             tx.execute(
-                "UPDATE policy_requests SET status = ?1, decided_by = ?2, decided_at_ms = ?3, note = ?4, applied_rule_id = ?5 WHERE id = ?6",
+                "UPDATE policy_requests SET status = ?1, decided_by = ?2, decided_at_ms = ?3, note = ?4, applied_rule_id = ?5, require_wrapper = ?6 WHERE id = ?7",
                 params![
                     new_status.as_str(),
                     principal.id,
                     ts,
                     note,
                     applied_rule_id,
+                    effective_require_wrapper,
                     request_id
                 ],
             )
@@ -534,6 +640,7 @@ impl Engine {
                     "request_id": request_id,
                     "requested_by": existing.requested_by,
                     "applied_rule_id": applied_rule_id,
+                    "require_wrapper": effective_require_wrapper,
                     "note": note,
                 }),
             )?;
@@ -544,6 +651,7 @@ impl Engine {
                 decided_at_ms: Some(ts),
                 note: note.clone(),
                 applied_rule_id,
+                require_wrapper: effective_require_wrapper,
                 ..existing
             })
         })?;
@@ -559,6 +667,8 @@ impl Engine {
                         command_prefix: updated.command_prefix.clone(),
                         command_regex: updated.command_regex.clone(),
                         interactive: updated.interactive,
+                        require_wrapper: updated.require_wrapper.clone(),
+                        require_wrapper_args: vec![],
                         reason: Some(format!(
                             "Approved preauthorization request {} by {}: {}",
                             updated.id, principal.id, updated.reason
@@ -638,6 +748,23 @@ impl Engine {
                 .insert(op_id.clone(), req.env_overrides.clone());
         }
 
+        let decision =
+            self.policy
+                .evaluate_execute(principal, workspace, &req.command, req.interactive);
+
+        let required_wrapper = if decision.effect != PolicyEffect::Deny {
+            decision.required_wrapper.as_ref()
+        } else {
+            None
+        };
+        let normalized_wrappers = self.normalize_and_enforce_wrappers(
+            &req.wrappers,
+            req.wrapper.as_ref(),
+            required_wrapper,
+            req.interactive,
+        )?;
+        let wrapper_ids: Vec<String> = normalized_wrappers.iter().map(|w| w.id.clone()).collect();
+
         let spec = OperationSpec {
             command: req.command.clone(),
             cwd,
@@ -648,11 +775,9 @@ impl Engine {
             pty_size: req.pty_size,
             locks: req.locks.clone(),
             allocate_port_envs: req.allocate_port_envs.clone(),
+            wrapper: normalized_wrappers.first().cloned(),
+            wrappers: normalized_wrappers,
         };
-
-        let decision =
-            self.policy
-                .evaluate_execute(principal, workspace, &spec.command, spec.interactive);
 
         let initial_state = if decision.effect == PolicyEffect::Deny {
             OperationState::Denied
@@ -696,6 +821,9 @@ impl Engine {
                 "intent": req.intent.summary,
                 "policy_effect": decision.effect,
                 "matched_rule": decision.matched_rule,
+                "wrapper_id": wrapper_ids.first().map(String::as_str),
+                "wrapper_ids": wrapper_ids,
+                "enforced_wrapper": decision.required_wrapper.as_ref().map(|w| w.id.as_str()),
             }),
         )?;
 
@@ -990,6 +1118,29 @@ impl Engine {
         };
 
         let ts = now_ms();
+        // If policy requires a wrapper (e.g. jai) and this op doesn't have it yet, enforce it now.
+        if decision.effect != PolicyEffect::Deny {
+            if let Some(ref req_w) = decision.required_wrapper {
+                let updated_wrappers = self.normalize_and_enforce_wrappers(
+                    &op.spec.wrappers,
+                    op.spec.wrapper.as_ref(),
+                    Some(req_w),
+                    op.spec.interactive,
+                )?;
+                if updated_wrappers != op.spec.effective_wrappers() {
+                    let mut new_spec = op.spec.clone();
+                    new_spec.wrapper = updated_wrappers.first().cloned();
+                    new_spec.wrappers = updated_wrappers;
+                    let new_spec_json =
+                        serde_json::to_string(&new_spec).unwrap_or_else(|_| "{}".into());
+                    tx.execute(
+                        "UPDATE operations SET spec_json = ?1, updated_at_ms = ?2 WHERE id = ?3",
+                        params![new_spec_json, ts, op_id],
+                    )
+                    .map_err(|e| DscrError::Storage(e.to_string()))?;
+                }
+            }
+        }
         match decision.effect {
             PolicyEffect::Deny => {
                 tx.execute(
@@ -1139,10 +1290,22 @@ impl Engine {
                 params![ts, op_id],
             )
             .map_err(|e| DscrError::Storage(e.to_string()))?;
+            let wrapper_ids: Vec<String> = op
+                .spec
+                .effective_wrappers()
+                .into_iter()
+                .map(|w| w.id)
+                .collect();
+            let wrapper_id = wrapper_ids.first().cloned();
+            let wrapper_ids_json = if wrapper_ids.is_empty() {
+                None
+            } else {
+                serde_json::to_string(&wrapper_ids).ok()
+            };
             tx.execute(
-                "INSERT INTO executions (id, op_id, attempt, state, started_at_ms)
-                 VALUES (?1, ?2, ?3, 'starting', ?4)",
-                params![exec_id, op_id, attempt as i64, ts],
+                "INSERT INTO executions (id, op_id, attempt, state, wrapper_id, wrapper_ids_json, started_at_ms)
+                 VALUES (?1, ?2, ?3, 'starting', ?4, ?5, ?6)",
+                params![exec_id, op_id, attempt as i64, wrapper_id, wrapper_ids_json, ts],
             )
             .map_err(|e| DscrError::Storage(e.to_string()))?;
             let _ = emitted;
@@ -1192,6 +1355,8 @@ impl Engine {
                             "pgid": pgid,
                             "command": op.spec.command,
                             "interactive": op.spec.interactive,
+                            "wrapper_id": op.spec.effective_wrappers().first().map(|w| w.id.as_str()),
+                            "wrapper_ids": op.spec.effective_wrappers().into_iter().map(|w| w.id).collect::<Vec<_>>(),
                         }),
                     )?;
                     Ok(())
@@ -1303,12 +1468,16 @@ impl Engine {
         approve: bool,
         note: Option<String>,
         save_rule: bool,
+        require_wrapper: Option<String>,
     ) -> DscrResult<ApprovalRequest> {
         if !principal.is_human() && !principal.has_scope("approve") {
             return Err(DscrError::Unauthorized(
                 "only human or approve-scoped principals may decide approvals".into(),
             ));
         }
+        let cleaned_require_wrapper = require_wrapper
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         let mut ready_to_dispatch = Vec::new();
         let (updated, op) = self.store.with_tx(|tx, emitted| {
             let apr = tx
@@ -1342,11 +1511,34 @@ impl Engine {
             .map_err(|e| DscrError::Storage(e.to_string()))?;
 
             if approve {
-                tx.execute(
-                    "UPDATE operations SET state = 'ready', revision = revision + 1, updated_at_ms = ?1 WHERE id = ?2",
-                    params![ts, op.id],
-                )
-                .map_err(|e| DscrError::Storage(e.to_string()))?;
+                if let Some(ref wid) = cleaned_require_wrapper {
+                    let req_w = WrapperRequest {
+                        id: wid.clone(),
+                        args: vec![],
+                    };
+                    let updated_wrappers = self.normalize_and_enforce_wrappers(
+                        &op.spec.wrappers,
+                        op.spec.wrapper.as_ref(),
+                        Some(&req_w),
+                        op.spec.interactive,
+                    )?;
+                    let mut new_spec = op.spec.clone();
+                    new_spec.wrapper = updated_wrappers.first().cloned();
+                    new_spec.wrappers = updated_wrappers;
+                    let new_spec_json =
+                        serde_json::to_string(&new_spec).unwrap_or_else(|_| "{}".into());
+                    tx.execute(
+                        "UPDATE operations SET spec_json = ?1, state = 'ready', revision = revision + 1, updated_at_ms = ?2 WHERE id = ?3",
+                        params![new_spec_json, ts, op.id],
+                    )
+                    .map_err(|e| DscrError::Storage(e.to_string()))?;
+                } else {
+                    tx.execute(
+                        "UPDATE operations SET state = 'ready', revision = revision + 1, updated_at_ms = ?1 WHERE id = ?2",
+                        params![ts, op.id],
+                    )
+                    .map_err(|e| DscrError::Storage(e.to_string()))?;
+                }
                 Store::append_event_tx(
                     tx,
                     emitted,
@@ -1356,7 +1548,11 @@ impl Engine {
                     None,
                     &principal.id,
                     "operation.approved",
-                    json!({ "approval_id": approval_id, "note": note }),
+                    json!({
+                        "approval_id": approval_id,
+                        "note": note,
+                        "require_wrapper": cleaned_require_wrapper,
+                    }),
                 )?;
                 ready_to_dispatch.push(op.id.clone());
             } else {
@@ -1400,6 +1596,8 @@ impl Engine {
                     command_prefix: vec![op.spec.command[..prefix_len].to_vec()],
                     command_regex: None,
                     interactive: None,
+                    require_wrapper: cleaned_require_wrapper,
+                    require_wrapper_args: vec![],
                     reason: Some(format!(
                         "Promoted from approval {} by {} for {}",
                         updated.id, principal.id, op.created_by
@@ -1614,6 +1812,23 @@ impl Engine {
                         .unwrap()
                         .insert(op_id.clone(), node.operation.env_overrides.clone());
                 }
+                let decision = self.policy.evaluate_execute(
+                    principal,
+                    &ws,
+                    &node.operation.command,
+                    node.operation.interactive,
+                );
+                let required_wrapper = if decision.effect != PolicyEffect::Deny {
+                    decision.required_wrapper.as_ref()
+                } else {
+                    None
+                };
+                let normalized_wrappers = self.normalize_and_enforce_wrappers(
+                    &node.operation.wrappers,
+                    node.operation.wrapper.as_ref(),
+                    required_wrapper,
+                    node.operation.interactive,
+                )?;
                 let spec = OperationSpec {
                     command: node.operation.command.clone(),
                     cwd,
@@ -1624,10 +1839,9 @@ impl Engine {
                     pty_size: node.operation.pty_size,
                     locks: node.operation.locks.clone(),
                     allocate_port_envs: node.operation.allocate_port_envs.clone(),
+                    wrapper: normalized_wrappers.first().cloned(),
+                    wrappers: normalized_wrappers,
                 };
-                let decision =
-                    self.policy
-                        .evaluate_execute(principal, &ws, &spec.command, spec.interactive);
                 let initial_state = if decision.effect == PolicyEffect::Deny {
                     OperationState::Denied
                 } else {
@@ -2076,6 +2290,8 @@ mod tests {
                     pty_size: None,
                     locks: vec![],
                     allocate_port_envs: vec![],
+                    wrapper: None,
+                    wrappers: vec![],
                     intent: dscr_core::Intent {
                         summary: "Step 1".into(),
                         ..Default::default()
@@ -2120,6 +2336,8 @@ mod tests {
                         pty_size: None,
                         locks: vec![],
                         allocate_port_envs: vec![],
+                        wrapper: None,
+                        wrappers: vec![],
                         intent: dscr_core::Intent {
                             summary: "Step 2".into(),
                             ..Default::default()

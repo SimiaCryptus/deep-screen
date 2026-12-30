@@ -1,6 +1,7 @@
 use dscr_core::{
-    AttachContinuationRequest, EdgeCondition, Intent, JoinMode, LogStream, PollEventsRequest,
-    Principal, RequestPreauthorizationRequest, SubmitOperationRequest,
+    AttachContinuationRequest, EdgeCondition, Intent, JoinMode, LogStream, LsofQuery,
+    PollEventsRequest, Principal, PsQuery, RequestPreauthorizationRequest, SubmitOperationRequest,
+    TopQuery, WrapperRequest,
 };
 use dscr_graph::Engine;
 use serde::{Deserialize, Serialize};
@@ -57,6 +58,27 @@ pub fn tool_specs() -> Vec<McpToolSpec> {
                     "max_retries": { "type": "integer", "default": 0 },
                     "graph_id": { "type": "string" },
                     "env_overrides": { "type": "object", "additionalProperties": { "type": "string" } },
+                    "wrapper": {
+                        "type": "object",
+                        "description": "Optional single wrapper (shorthand for wrappers: [...])",
+                        "properties": {
+                            "id": { "type": "string", "description": "Configured wrapper id (e.g. strace, perf_trace, bpftrace, jai, jai_strict, jai_bare)" },
+                            "args": { "type": "array", "items": { "type": "string" }, "description": "Optional extra wrapper arguments" }
+                        },
+                        "required": ["id"]
+                    },
+                    "wrappers": {
+                        "type": "array",
+                        "description": "Optional ordered list of non-exclusive wrappers applied outermost-to-innermost (e.g. [{\"id\":\"strace\"}, {\"id\":\"jai_strict\"}])",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": { "type": "string" },
+                                "args": { "type": "array", "items": { "type": "string" } }
+                            },
+                            "required": ["id"]
+                        }
+                    },
                     "on_success_command": { "type": "array", "items": { "type": "string" } },
                     "on_failure_command": { "type": "array", "items": { "type": "string" } }
                 },
@@ -94,15 +116,37 @@ pub fn tool_specs() -> Vec<McpToolSpec> {
         },
         McpToolSpec {
             name: "get_execution_logs".into(),
-            description: "Read historical stdout, stderr, or pty logs for an execution by byte offset or tail.".into(),
+            description: "Read historical stdout, stderr, pty, or trace logs for an execution by byte offset or tail.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "exec_id": { "type": "string" },
-                    "stream": { "type": "string", "enum": ["stdout", "stderr", "pty"], "default": "stdout" },
+                    "stream": { "type": "string", "enum": ["stdout", "stderr", "pty", "trace"], "default": "stdout" },
                     "offset": { "type": "integer" },
                     "tail_bytes": { "type": "integer", "default": 16384 },
                     "limit": { "type": "integer", "default": 32768 }
+                },
+                "required": ["exec_id"]
+            }),
+        },
+        McpToolSpec {
+            name: "list_wrappers".into(),
+            description: "List configured execution tracing wrappers (such as strace, perf_trace, bpftrace) and whether each binary is available on this host.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {}
+            }),
+        },
+        McpToolSpec {
+            name: "get_execution_trace".into(),
+            description: "Read captured wrapper trace output (strace, perf trace, bpftrace, etc.) for an execution separately from stdout/stderr.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "exec_id": { "type": "string" },
+                    "offset": { "type": "integer" },
+                    "tail_bytes": { "type": "integer", "default": 32768 },
+                    "limit": { "type": "integer", "default": 65536 }
                 },
                 "required": ["exec_id"]
             }),
@@ -181,6 +225,7 @@ pub fn tool_specs() -> Vec<McpToolSpec> {
                     },
                     "command_regex": { "type": "string", "description": "Optional regex matching allowed commands" },
                     "interactive": { "type": "boolean", "description": "Optional interactive PTY filter (omit for any)" },
+                    "require_wrapper": { "type": "string", "description": "Optional sandboxing/tracing wrapper id (e.g. jai, jai_strict) to require for matching commands" },
                     "reason": { "type": "string", "description": "Why this preauthorization is needed" }
                 },
                 "required": ["reason"]
@@ -193,6 +238,82 @@ pub fn tool_specs() -> Vec<McpToolSpec> {
                 "type": "object",
                 "properties": {
                     "pending_only": { "type": "boolean", "default": false }
+                }
+            }),
+        },
+        McpToolSpec {
+            name: "inspect_proc".into(),
+            description: "Inspect detailed /proc/<pid> data (stat, status, io, limits, cgroup, fds, threads, and optional redacted environ for own supervised executions) correlated with Deep Screen executions. Agents may read unmanaged host processes (without environ) and their own supervised processes; other principals' managed processes are isolated.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "pid": { "type": "integer", "description": "OS process ID" },
+                    "include_env": { "type": "boolean", "default": false, "description": "Include secret-redacted process environment variables (humans or own supervised processes only)" }
+                },
+                "required": ["pid"]
+            }),
+        },
+        McpToolSpec {
+            name: "get_execution_pids".into(),
+            description: "List all tracked PIDs (root, child, sidecar) observed for an execution, connecting executions to /proc, ps, top, and lsof.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "exec_id": { "type": "string" }
+                },
+                "required": ["exec_id"]
+            }),
+        },
+        McpToolSpec {
+            name: "ps".into(),
+            description: "Query ps-style process summaries correlated with Deep Screen execution/operation attribution.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "workspace": { "type": "string" },
+                    "exec_id": { "type": "string" },
+                    "op_id": { "type": "string" },
+                    "graph_id": { "type": "string" },
+                    "pid": { "type": "integer" },
+                    "state": { "type": "string" },
+                    "search": { "type": "string" },
+                    "supervised_only": { "type": "boolean", "default": false },
+                    "sort": { "type": "string", "enum": ["pid", "cpu", "mem", "rss", "vsz", "io", "fds", "threads", "start_time", "name"] },
+                    "order": { "type": "string", "enum": ["asc", "desc"] },
+                    "limit": { "type": "integer", "default": 100 }
+                }
+            }),
+        },
+        McpToolSpec {
+            name: "top".into(),
+            description: "Run a top-like query returning host CPU/memory/load summary and top resource-consuming processes correlated with Deep Screen executions.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "sort_by": { "type": "string", "enum": ["cpu", "memory", "rss", "io", "fds", "threads"], "default": "cpu" },
+                    "limit": { "type": "integer", "default": 25 },
+                    "workspace": { "type": "string" },
+                    "exec_id": { "type": "string" },
+                    "supervised_only": { "type": "boolean", "default": false },
+                    "sample_ms": { "type": "integer", "default": 150 }
+                }
+            }),
+        },
+        McpToolSpec {
+            name: "lsof".into(),
+            description: "Inspect open file descriptors, pipes, and TCP/UDP/Unix sockets (lsof-style) correlated with Deep Screen executions.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "pid": { "type": "integer" },
+                    "exec_id": { "type": "string" },
+                    "op_id": { "type": "string" },
+                    "workspace": { "type": "string" },
+                    "kind": { "type": "string", "enum": ["file", "socket", "pipe", "anon_inode", "device", "other"] },
+                    "path_contains": { "type": "string" },
+                    "listening_only": { "type": "boolean", "default": false },
+                    "supervised_only": { "type": "boolean", "default": false },
+                    "limit": { "type": "integer", "default": 200 }
                 }
             }),
         },
@@ -275,6 +396,9 @@ pub async fn invoke_tool(
                 })
                 .unwrap_or_default();
 
+            let wrappers = parse_wrappers_arg(args);
+            let wrapper = wrappers.first().cloned();
+
             let on_success = args
                 .get("on_success_command")
                 .and_then(Value::as_array)
@@ -294,6 +418,8 @@ pub async fn invoke_tool(
                         pty_size: None,
                         locks: vec![],
                         allocate_port_envs: vec![],
+                        wrapper: None,
+                        wrappers: vec![],
                         intent: Intent {
                             summary: format!("on_success continuation for {}", command.join(" ")),
                             ..Default::default()
@@ -325,6 +451,8 @@ pub async fn invoke_tool(
                         pty_size: None,
                         locks: vec![],
                         allocate_port_envs: vec![],
+                        wrapper: None,
+                        wrappers: vec![],
                         intent: Intent {
                             summary: format!("on_failure continuation for {}", command.join(" ")),
                             ..Default::default()
@@ -349,6 +477,8 @@ pub async fn invoke_tool(
                 pty_size: None,
                 locks: vec![],
                 allocate_port_envs: vec![],
+                wrapper,
+                wrappers,
                 intent: Intent {
                     summary: intent_summary,
                     ..Default::default()
@@ -416,6 +546,8 @@ pub async fn invoke_tool(
                     pty_size: None,
                     locks: vec![],
                     allocate_port_envs: vec![],
+                    wrapper: parse_wrappers_arg(args).first().cloned(),
+                    wrappers: parse_wrappers_arg(args),
                     intent: Intent {
                         summary: args
                             .get("intent_summary")
@@ -499,6 +631,56 @@ pub async fn invoke_tool(
                     content: json!({
                         "exec_id": exec_id,
                         "stream": stream.as_str(),
+                        "offset": chunk.offset,
+                        "next_offset": chunk.next_offset,
+                        "total_bytes": chunk.total_bytes,
+                        "text": String::from_utf8_lossy(&chunk.data),
+                    }),
+                    is_error: false,
+                    linked_op_id: None,
+                    approval_id: None,
+                },
+                Err(e) => err_outcome(e.to_string()),
+            }
+        }
+        "list_wrappers" => McpToolCallOutcome {
+            content: json!({ "wrappers": engine.wrappers().list() }),
+            is_error: false,
+            linked_op_id: None,
+            approval_id: None,
+        },
+        "get_execution_trace" => {
+            let exec_id = match args.get("exec_id").and_then(Value::as_str) {
+                Some(s) => s,
+                None => return err_outcome("exec_id is required"),
+            };
+            let (exec, _op) = match engine.get_execution_for_principal(principal, exec_id) {
+                Ok(pair) => pair,
+                Err(e) => return err_outcome(e.to_string()),
+            };
+            let res = if let Some(off) = args.get("offset").and_then(Value::as_u64) {
+                let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(65536) as usize;
+                engine
+                    .store
+                    .logs()
+                    .read_range(exec_id, LogStream::Trace, off, limit)
+            } else {
+                let tail = args
+                    .get("tail_bytes")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(32768) as usize;
+                engine
+                    .store
+                    .logs()
+                    .read_tail(exec_id, LogStream::Trace, tail)
+            };
+            match res {
+                Ok(chunk) => McpToolCallOutcome {
+                    content: json!({
+                        "exec_id": exec_id,
+                        "op_id": exec.op_id,
+                        "wrapper_id": exec.wrapper_id,
+                        "has_trace": exec.wrapper_id.is_some() || chunk.total_bytes > 0,
                         "offset": chunk.offset,
                         "next_offset": chunk.next_offset,
                         "total_bytes": chunk.total_bytes,
@@ -657,6 +839,10 @@ pub async fn invoke_tool(
                     .and_then(Value::as_str)
                     .map(str::to_string),
                 interactive: args.get("interactive").and_then(Value::as_bool),
+                require_wrapper: args
+                    .get("require_wrapper")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
                 reason: args
                     .get("reason")
                     .and_then(Value::as_str)
@@ -691,6 +877,77 @@ pub async fn invoke_tool(
                         approval_id: None,
                     }
                 }
+                Err(e) => err_outcome(e.to_string()),
+            }
+        }
+        "inspect_proc" => {
+            let Some(pid) = args.get("pid").and_then(Value::as_u64).map(|v| v as u32) else {
+                return err_outcome("pid is required");
+            };
+            let include_env = args
+                .get("include_env")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            match engine.inspect_proc(principal, pid, include_env) {
+                Ok(snap) => McpToolCallOutcome {
+                    content: serde_json::to_value(snap).unwrap_or(Value::Null),
+                    is_error: false,
+                    linked_op_id: None,
+                    approval_id: None,
+                },
+                Err(e) => err_outcome(e.to_string()),
+            }
+        }
+        "get_execution_pids" => {
+            let Some(exec_id) = args.get("exec_id").and_then(Value::as_str) else {
+                return err_outcome("exec_id is required");
+            };
+            match engine.get_execution_pids(principal, exec_id) {
+                Ok(pids) => McpToolCallOutcome {
+                    content: json!({ "exec_id": exec_id, "pids": pids }),
+                    is_error: false,
+                    linked_op_id: None,
+                    approval_id: None,
+                },
+                Err(e) => err_outcome(e.to_string()),
+            }
+        }
+        "ps" => {
+            let q: PsQuery = serde_json::from_value(args.clone()).unwrap_or_default();
+            match engine.query_ps(principal, &q) {
+                Ok(resp) => McpToolCallOutcome {
+                    content: serde_json::to_value(resp).unwrap_or(Value::Null),
+                    is_error: false,
+                    linked_op_id: None,
+                    approval_id: None,
+                },
+                Err(e) => err_outcome(e.to_string()),
+            }
+        }
+        "top" => {
+            let q: TopQuery = serde_json::from_value(args.clone()).unwrap_or_default();
+            let eng = engine.clone();
+            let p = principal.clone();
+            match tokio::task::spawn_blocking(move || eng.query_top(&p, &q)).await {
+                Ok(Ok(resp)) => McpToolCallOutcome {
+                    content: serde_json::to_value(resp).unwrap_or(Value::Null),
+                    is_error: false,
+                    linked_op_id: None,
+                    approval_id: None,
+                },
+                Ok(Err(e)) => err_outcome(e.to_string()),
+                Err(e) => err_outcome(e.to_string()),
+            }
+        }
+        "lsof" => {
+            let q: LsofQuery = serde_json::from_value(args.clone()).unwrap_or_default();
+            match engine.query_lsof(principal, &q) {
+                Ok(resp) => McpToolCallOutcome {
+                    content: serde_json::to_value(resp).unwrap_or(Value::Null),
+                    is_error: false,
+                    linked_op_id: None,
+                    approval_id: None,
+                },
                 Err(e) => err_outcome(e.to_string()),
             }
         }
@@ -756,7 +1013,7 @@ pub async fn wait_for_operation_settlement(
     let op = engine.store.get_operation(op_id)?;
     let execs = engine.store.list_executions_for_op(op_id)?;
     let latest_exec = execs.last().cloned();
-    let (stdout, stderr, pty) = if include_logs {
+    let (stdout, stderr, pty, trace) = if include_logs {
         if let Some(ref ex) = latest_exec {
             let s_out = engine
                 .store
@@ -776,12 +1033,18 @@ pub async fn wait_for_operation_settlement(
                 .read_tail(&ex.id, LogStream::Pty, max_log_bytes)
                 .map(|c| String::from_utf8_lossy(&c.data).into_owned())
                 .unwrap_or_default();
-            (s_out, s_err, s_pty)
+            let s_trace = engine
+                .store
+                .logs()
+                .read_tail(&ex.id, LogStream::Trace, max_log_bytes)
+                .map(|c| String::from_utf8_lossy(&c.data).into_owned())
+                .unwrap_or_default();
+            (s_out, s_err, s_pty, s_trace)
         } else {
-            (String::new(), String::new(), String::new())
+            (String::new(), String::new(), String::new(), String::new())
         }
     } else {
-        (String::new(), String::new(), String::new())
+        (String::new(), String::new(), String::new(), String::new())
     };
 
     Ok(json!({
@@ -790,9 +1053,64 @@ pub async fn wait_for_operation_settlement(
         "stdout": stdout,
         "stderr": stderr,
         "pty": pty,
+        "trace": trace,
         "timed_out": timed_out,
         "cancelled": cancelled,
     }))
+}
+
+fn parse_single_wrapper(val: &Value) -> Option<WrapperRequest> {
+    if let Some(obj) = val.as_object() {
+        let id = obj.get("id").and_then(Value::as_str)?.trim().to_string();
+        if id.is_empty() {
+            return None;
+        }
+        let extra_args = obj
+            .get("args")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        return Some(WrapperRequest {
+            id,
+            args: extra_args,
+        });
+    }
+    if let Some(id) = val.as_str() {
+        let trimmed = id.trim();
+        if !trimmed.is_empty() {
+            return Some(WrapperRequest {
+                id: trimmed.to_string(),
+                args: vec![],
+            });
+        }
+    }
+    None
+}
+
+fn parse_wrappers_arg(args: &Value) -> Vec<WrapperRequest> {
+    let mut out = Vec::new();
+    if let Some(arr) = args.get("wrappers").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(w) = parse_single_wrapper(item) {
+                if !out.iter().any(|existing: &WrapperRequest| existing.id == w.id) {
+                    out.push(w);
+                }
+            }
+        }
+    }
+    if let Some(w_val) = args.get("wrapper") {
+        if let Some(w) = parse_single_wrapper(w_val) {
+            if !out.iter().any(|existing: &WrapperRequest| existing.id == w.id) {
+                out.push(w);
+            }
+        }
+    }
+    out
 }
 
 fn err_outcome(msg: impl Into<String>) -> McpToolCallOutcome {
@@ -929,7 +1247,7 @@ mod tests {
         let apr2 = apr_id.clone();
         tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(80)).await;
-            eng2.decide_approval(&human, &apr2, true, None, false)
+            eng2.decide_approval(&human, &apr2, true, None, false, None)
                 .unwrap();
         });
 

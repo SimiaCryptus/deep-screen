@@ -88,4 +88,33 @@ describe('urlState breadcrumbs', () => {
     );
     expect(crumbs.map((c) => c.label)).toEqual(['acme-webapp', 'Agent Chat', 'Build triage']);
   });
+
+  it('round-trips process inspector sub-views, PID, and exec filter with breadcrumbs', () => {
+    const hash = serializeUiUrlHash({
+      ...DEFAULT_UI_STATE,
+      tab: 'processes',
+      workspace: '/projects/acme-webapp',
+      processSubTab: 'proc',
+      pid: 4210,
+      execId: 'exec_01JDEV01',
+    });
+    expect(hash).toBe('#/processes/proc/4210?ws=%2Fprojects%2Facme-webapp&exec=exec_01JDEV01');
+
+    const parsed = parseUiUrlState(hash);
+    expect(parsed).toMatchObject({
+      tab: 'processes',
+      workspace: '/projects/acme-webapp',
+      processSubTab: 'proc',
+      pid: 4210,
+      execId: 'exec_01JDEV01',
+    });
+
+    const crumbs = buildBreadcrumbs(parsed);
+    expect(crumbs.map((c) => c.label)).toEqual([
+      'acme-webapp',
+      'Process Inspector',
+      '/proc',
+      'PID 4210',
+    ]);
+  });
 });

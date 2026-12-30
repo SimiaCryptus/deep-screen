@@ -4,7 +4,8 @@ use dscr_core::{
     new_id, now_ms, ApprovalRequest, ApprovalStatus, AuditBundle, AuthTokenRecord,
     ChatMessageRecord, ChatSession, DependencyEdge, DscrError, DscrResult, EdgeCondition, Event,
     Execution, ExecutionState, ExecutionSummary, GraphSnapshot, Intent, JoinMode, LogStream,
-    Operation, OperationSpec, OperationState, PolicyRequest, Principal, PrincipalKind,
+    Operation, OperationSpec, OperationState, PidAttribution, PolicyRequest, Principal,
+    PrincipalKind, TrackedPidRecord,
 };
 use logs::LogStore;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -58,6 +59,9 @@ CREATE TABLE IF NOT EXISTS executions (
     stdout_bytes    INTEGER NOT NULL DEFAULT 0,
     stderr_bytes    INTEGER NOT NULL DEFAULT 0,
     pty_bytes       INTEGER NOT NULL DEFAULT 0,
+    wrapper_id      TEXT,
+    wrapper_ids_json TEXT,
+    trace_bytes     INTEGER NOT NULL DEFAULT 0,
     started_at_ms   INTEGER NOT NULL,
     ended_at_ms     INTEGER
 );
@@ -83,6 +87,7 @@ CREATE TABLE IF NOT EXISTS policy_requests (
     command_prefix_json TEXT NOT NULL,
     command_regex       TEXT,
     interactive         INTEGER,
+    require_wrapper     TEXT,
     reason              TEXT NOT NULL,
     status              TEXT NOT NULL,
     decided_by          TEXT,
@@ -141,11 +146,27 @@ CREATE TABLE IF NOT EXISTS chat_messages (
     created_at_ms   INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS execution_pids (
+    exec_id         TEXT NOT NULL REFERENCES executions(id) ON DELETE CASCADE,
+    op_id           TEXT NOT NULL REFERENCES operations(id) ON DELETE CASCADE,
+    pid             INTEGER NOT NULL,
+    ppid            INTEGER,
+    role            TEXT NOT NULL,
+    comm            TEXT NOT NULL DEFAULT '',
+    proc_start_time INTEGER,
+    first_seen_ms   INTEGER NOT NULL,
+    last_seen_ms    INTEGER NOT NULL,
+    alive           INTEGER NOT NULL DEFAULT 1,
+    PRIMARY KEY (exec_id, pid)
+);
+
 CREATE INDEX IF NOT EXISTS idx_events_workspace_seq ON events(workspace, seq);
 CREATE INDEX IF NOT EXISTS idx_events_op_seq ON events(op_id, seq);
 CREATE INDEX IF NOT EXISTS idx_ops_workspace_state ON operations(workspace, state);
 CREATE INDEX IF NOT EXISTS idx_execs_op ON executions(op_id, attempt);
 CREATE INDEX IF NOT EXISTS idx_chat_messages_session_seq ON chat_messages(session_id, seq);
+CREATE INDEX IF NOT EXISTS idx_execution_pids_pid ON execution_pids(pid, last_seen_ms);
+CREATE INDEX IF NOT EXISTS idx_execution_pids_op ON execution_pids(op_id);
 "#;
 
 pub struct Store {
@@ -172,6 +193,10 @@ impl Store {
             "ALTER TABLE auth_tokens ADD COLUMN label TEXT",
             "ALTER TABLE auth_tokens ADD COLUMN source TEXT NOT NULL DEFAULT 'cli'",
             "ALTER TABLE auth_tokens ADD COLUMN revoked_at_ms INTEGER",
+            "ALTER TABLE executions ADD COLUMN wrapper_id TEXT",
+            "ALTER TABLE executions ADD COLUMN wrapper_ids_json TEXT",
+            "ALTER TABLE executions ADD COLUMN trace_bytes INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE policy_requests ADD COLUMN require_wrapper TEXT",
         ] {
             let _ = conn.execute(alter, []);
         }
@@ -427,7 +452,7 @@ impl Store {
 
     pub fn get_execution_conn(conn: &Connection, exec_id: &str) -> DscrResult<Execution> {
         conn.query_row(
-            "SELECT id, op_id, attempt, pid, pgid, proc_start_time, state, exit_code, exit_signal, terminated_by, stdout_bytes, stderr_bytes, pty_bytes, started_at_ms, ended_at_ms
+            "SELECT id, op_id, attempt, pid, pgid, proc_start_time, state, exit_code, exit_signal, terminated_by, stdout_bytes, stderr_bytes, pty_bytes, wrapper_id, wrapper_ids_json, trace_bytes, started_at_ms, ended_at_ms
              FROM executions WHERE id = ?1",
             params![exec_id],
             map_execution,
@@ -441,7 +466,7 @@ impl Store {
         self.with_conn(|conn| {
             let mut stmt = conn
                 .prepare(
-                    "SELECT id, op_id, attempt, pid, pgid, proc_start_time, state, exit_code, exit_signal, terminated_by, stdout_bytes, stderr_bytes, pty_bytes, started_at_ms, ended_at_ms
+                    "SELECT id, op_id, attempt, pid, pgid, proc_start_time, state, exit_code, exit_signal, terminated_by, stdout_bytes, stderr_bytes, pty_bytes, wrapper_id, wrapper_ids_json, trace_bytes, started_at_ms, ended_at_ms
                      FROM executions WHERE op_id = ?1 ORDER BY attempt ASC",
                 )
                 .map_err(|e| DscrError::Storage(e.to_string()))?;
@@ -462,13 +487,13 @@ impl Store {
     ) -> DscrResult<Vec<(Execution, Operation)>> {
         self.with_conn(|conn| {
             let sql = if workspace.is_some() {
-                "SELECT e.id, e.op_id, e.attempt, e.pid, e.pgid, e.proc_start_time, e.state, e.exit_code, e.exit_signal, e.terminated_by, e.stdout_bytes, e.stderr_bytes, e.pty_bytes, e.started_at_ms, e.ended_at_ms,
+                "SELECT e.id, e.op_id, e.attempt, e.pid, e.pgid, e.proc_start_time, e.state, e.exit_code, e.exit_signal, e.terminated_by, e.stdout_bytes, e.stderr_bytes, e.pty_bytes, e.wrapper_id, e.wrapper_ids_json, e.trace_bytes, e.started_at_ms, e.ended_at_ms,
                         o.id, o.graph_id, o.workspace, o.created_by, o.intent_json, o.spec_json, o.join_mode, o.state, o.revision, o.created_at_ms, o.updated_at_ms
                  FROM executions e JOIN operations o ON e.op_id = o.id
                  WHERE e.state IN ('starting', 'running', 'orphaned_alive') AND o.workspace = ?1
                  ORDER BY e.started_at_ms DESC"
             } else {
-                "SELECT e.id, e.op_id, e.attempt, e.pid, e.pgid, e.proc_start_time, e.state, e.exit_code, e.exit_signal, e.terminated_by, e.stdout_bytes, e.stderr_bytes, e.pty_bytes, e.started_at_ms, e.ended_at_ms,
+                "SELECT e.id, e.op_id, e.attempt, e.pid, e.pgid, e.proc_start_time, e.state, e.exit_code, e.exit_signal, e.terminated_by, e.stdout_bytes, e.stderr_bytes, e.pty_bytes, e.wrapper_id, e.wrapper_ids_json, e.trace_bytes, e.started_at_ms, e.ended_at_ms,
                         o.id, o.graph_id, o.workspace, o.created_by, o.intent_json, o.spec_json, o.join_mode, o.state, o.revision, o.created_at_ms, o.updated_at_ms
                  FROM executions e JOIN operations o ON e.op_id = o.id
                  WHERE e.state IN ('starting', 'running', 'orphaned_alive')
@@ -477,7 +502,7 @@ impl Store {
             let mut stmt = conn.prepare(sql).map_err(|e| DscrError::Storage(e.to_string()))?;
             let mapper = |r: &rusqlite::Row<'_>| -> rusqlite::Result<(Execution, Operation)> {
                 let exec = map_execution_offset(r, 0)?;
-                let op = map_operation_offset(r, 15)?;
+                let op = map_operation_offset(r, 18)?;
                 Ok((exec, op))
             };
             let rows = if let Some(ws) = workspace {
@@ -507,7 +532,7 @@ impl Store {
                 "e.state IN ('succeeded', 'failed', 'killed', 'timed_out', 'lost_during_restart')"
             };
             let sql = format!(
-                "SELECT e.id, e.op_id, o.graph_id, o.spec_json, o.intent_json, o.created_by, e.state, e.exit_code, e.started_at_ms, e.ended_at_ms, e.stdout_bytes, e.stderr_bytes
+                "SELECT e.id, e.op_id, o.graph_id, o.spec_json, o.intent_json, o.created_by, e.state, e.exit_code, e.started_at_ms, e.ended_at_ms, e.stdout_bytes, e.stderr_bytes, e.wrapper_id, e.wrapper_ids_json, e.trace_bytes
                  FROM executions e JOIN operations o ON e.op_id = o.id
                  WHERE o.workspace = ?1 AND {state_clause}
                  ORDER BY e.started_at_ms DESC LIMIT ?2"
@@ -527,9 +552,14 @@ impl Store {
                         pty_size: None,
                         locks: vec![],
                         allocate_port_envs: vec![],
+                        wrapper: None,
+                        wrappers: vec![],
                     });
                     let intent: Intent = serde_json::from_str(&intent_json).unwrap_or_default();
                     let state_str: String = r.get(6)?;
+                    let wrapper_id: Option<String> = r.get(12)?;
+                    let wrapper_ids_json: Option<String> = r.get(13)?;
+                    let wrapper_ids = parse_wrapper_ids(wrapper_ids_json, wrapper_id.as_deref());
                     Ok(ExecutionSummary {
                         exec_id: r.get(0)?,
                         op_id: r.get(1)?,
@@ -543,9 +573,97 @@ impl Store {
                         ended_at_ms: r.get(9)?,
                         stdout_bytes: r.get::<_, i64>(10)? as u64,
                         stderr_bytes: r.get::<_, i64>(11)? as u64,
+                        wrapper_id,
+                        wrapper_ids,
+                        trace_bytes: r.get::<_, i64>(14)? as u64,
                     })
                 })
                 .map_err(|e| DscrError::Storage(e.to_string()))?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r.map_err(|e| DscrError::Storage(e.to_string()))?);
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn list_traces(
+        &self,
+        workspace: Option<&str>,
+        wrapper_id: Option<&str>,
+        limit: usize,
+    ) -> DscrResult<Vec<ExecutionSummary>> {
+        self.with_conn(|conn| {
+            let mut sql = String::from(
+                "SELECT e.id, e.op_id, o.graph_id, o.spec_json, o.intent_json, o.created_by, e.state, e.exit_code, e.started_at_ms, e.ended_at_ms, e.stdout_bytes, e.stderr_bytes, e.wrapper_id, e.wrapper_ids_json, e.trace_bytes
+                 FROM executions e JOIN operations o ON e.op_id = o.id
+                 WHERE (e.wrapper_id IS NOT NULL OR e.trace_bytes > 0)",
+            );
+            let mut idx = 1;
+            if workspace.is_some() {
+                sql.push_str(&format!(" AND o.workspace = ?{idx}"));
+                idx += 1;
+            }
+            if wrapper_id.is_some() {
+                sql.push_str(&format!(
+                    " AND (e.wrapper_id = ?{idx} OR COALESCE(e.wrapper_ids_json, '') LIKE '%\"' || ?{idx} || '\"%')"
+                ));
+                idx += 1;
+            }
+            sql.push_str(&format!(" ORDER BY e.started_at_ms DESC LIMIT ?{idx}"));
+
+            let mut stmt = conn
+                .prepare(&sql)
+                .map_err(|e| DscrError::Storage(e.to_string()))?;
+            let mapper = |r: &rusqlite::Row<'_>| -> rusqlite::Result<ExecutionSummary> {
+                let spec_json: String = r.get(3)?;
+                let intent_json: String = r.get(4)?;
+                let spec: OperationSpec =
+                    serde_json::from_str(&spec_json).unwrap_or(OperationSpec {
+                        command: vec![],
+                        cwd: PathBuf::new(),
+                        env_overrides: Default::default(),
+                        interactive: false,
+                        timeout_ms: None,
+                        max_retries: 0,
+                        pty_size: None,
+                        locks: vec![],
+                        allocate_port_envs: vec![],
+                        wrapper: None,
+                        wrappers: vec![],
+                    });
+                let intent: Intent = serde_json::from_str(&intent_json).unwrap_or_default();
+                let state_str: String = r.get(6)?;
+                let wrapper_id: Option<String> = r.get(12)?;
+                let wrapper_ids_json: Option<String> = r.get(13)?;
+                let wrapper_ids = parse_wrapper_ids(wrapper_ids_json, wrapper_id.as_deref());
+                Ok(ExecutionSummary {
+                    exec_id: r.get(0)?,
+                    op_id: r.get(1)?,
+                    graph_id: r.get(2)?,
+                    command: spec.command,
+                    intent_summary: intent.summary,
+                    created_by: r.get(5)?,
+                    state: ExecutionState::parse(&state_str),
+                    exit_code: r.get(7)?,
+                    started_at_ms: r.get(8)?,
+                    ended_at_ms: r.get(9)?,
+                    stdout_bytes: r.get::<_, i64>(10)? as u64,
+                    stderr_bytes: r.get::<_, i64>(11)? as u64,
+                    wrapper_id,
+                    wrapper_ids,
+                    trace_bytes: r.get::<_, i64>(14)? as u64,
+                })
+            };
+
+            let rows = match (workspace, wrapper_id) {
+                (Some(ws), Some(wid)) => stmt.query_map(params![ws, wid, limit as i64], mapper),
+                (Some(ws), None) => stmt.query_map(params![ws, limit as i64], mapper),
+                (None, Some(wid)) => stmt.query_map(params![wid, limit as i64], mapper),
+                (None, None) => stmt.query_map(params![limit as i64], mapper),
+            }
+            .map_err(|e| DscrError::Storage(e.to_string()))?;
+
             let mut out = Vec::new();
             for r in rows {
                 out.push(r.map_err(|e| DscrError::Storage(e.to_string()))?);
@@ -564,6 +682,7 @@ impl Store {
             LogStream::Stdout => "stdout_bytes",
             LogStream::Stderr => "stderr_bytes",
             LogStream::Pty => "pty_bytes",
+            LogStream::Trace => "trace_bytes",
         };
         let sql = format!("UPDATE executions SET {col} = ?1 WHERE id = ?2");
         self.with_conn(|conn| {
@@ -604,7 +723,7 @@ impl Store {
                 .map_err(|e| DscrError::Storage(e.to_string()))?;
             let mut exec_stmt = conn
                 .prepare(
-                    "SELECT ex.id, ex.op_id, ex.attempt, ex.pid, ex.pgid, ex.proc_start_time, ex.state, ex.exit_code, ex.exit_signal, ex.terminated_by, ex.stdout_bytes, ex.stderr_bytes, ex.pty_bytes, ex.started_at_ms, ex.ended_at_ms
+                    "SELECT ex.id, ex.op_id, ex.attempt, ex.pid, ex.pgid, ex.proc_start_time, ex.state, ex.exit_code, ex.exit_signal, ex.terminated_by, ex.stdout_bytes, ex.stderr_bytes, ex.pty_bytes, ex.wrapper_id, ex.wrapper_ids_json, ex.trace_bytes, ex.started_at_ms, ex.ended_at_ms
                      FROM executions ex
                      JOIN operations o ON ex.op_id = o.id
                      WHERE o.graph_id = ?1 ORDER BY ex.started_at_ms ASC",
@@ -750,10 +869,10 @@ impl Store {
     pub fn list_policy_requests(&self, pending_only: bool) -> DscrResult<Vec<PolicyRequest>> {
         self.with_conn(|conn| {
             let sql = if pending_only {
-                "SELECT id, requested_by, workspace, command_prefix_json, command_regex, interactive, reason, status, decided_by, decided_at_ms, note, applied_rule_id, created_at_ms
+                "SELECT id, requested_by, workspace, command_prefix_json, command_regex, interactive, require_wrapper, reason, status, decided_by, decided_at_ms, note, applied_rule_id, created_at_ms
                  FROM policy_requests WHERE status = 'pending' ORDER BY created_at_ms ASC"
             } else {
-                "SELECT id, requested_by, workspace, command_prefix_json, command_regex, interactive, reason, status, decided_by, decided_at_ms, note, applied_rule_id, created_at_ms
+                "SELECT id, requested_by, workspace, command_prefix_json, command_regex, interactive, require_wrapper, reason, status, decided_by, decided_at_ms, note, applied_rule_id, created_at_ms
                  FROM policy_requests ORDER BY created_at_ms DESC LIMIT 200"
             };
             let mut stmt = conn.prepare(sql).map_err(|e| DscrError::Storage(e.to_string()))?;
@@ -772,7 +891,7 @@ impl Store {
 
     pub fn get_policy_request_conn(conn: &Connection, id: &str) -> DscrResult<PolicyRequest> {
         conn.query_row(
-            "SELECT id, requested_by, workspace, command_prefix_json, command_regex, interactive, reason, status, decided_by, decided_at_ms, note, applied_rule_id, created_at_ms
+            "SELECT id, requested_by, workspace, command_prefix_json, command_regex, interactive, require_wrapper, reason, status, decided_by, decided_at_ms, note, applied_rule_id, created_at_ms
              FROM policy_requests WHERE id = ?1",
             params![id],
             map_policy_request,
@@ -1100,6 +1219,179 @@ impl Store {
         })
     }
 
+    // --- Tracked Execution PIDs ---
+
+    pub fn upsert_execution_pid(&self, rec: &TrackedPidRecord) -> DscrResult<()> {
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO execution_pids (exec_id, op_id, pid, ppid, role, comm, proc_start_time, first_seen_ms, last_seen_ms, alive)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 ON CONFLICT(exec_id, pid) DO UPDATE SET
+                   ppid = COALESCE(excluded.ppid, execution_pids.ppid),
+                   comm = CASE WHEN excluded.comm != '' THEN excluded.comm ELSE execution_pids.comm END,
+                   proc_start_time = COALESCE(excluded.proc_start_time, execution_pids.proc_start_time),
+                   last_seen_ms = MAX(execution_pids.last_seen_ms, excluded.last_seen_ms),
+                   alive = excluded.alive",
+                params![
+                    rec.exec_id,
+                    rec.op_id,
+                    rec.pid as i64,
+                    rec.ppid.map(|v| v as i64),
+                    rec.role,
+                    rec.comm,
+                    rec.proc_start_time.map(|v| v as i64),
+                    rec.first_seen_ms,
+                    rec.last_seen_ms,
+                    if rec.alive { 1i64 } else { 0i64 },
+                ],
+            )
+            .map_err(|e| DscrError::Storage(format!("upsert_execution_pid: {e}")))?;
+            Ok(())
+        })
+    }
+
+    pub fn mark_execution_pids_dead(
+        &self,
+        exec_id: &str,
+        still_alive_pids: &[u32],
+        ts_ms: i64,
+    ) -> DscrResult<()> {
+        self.with_conn(|conn| {
+            if still_alive_pids.is_empty() {
+                conn.execute(
+                    "UPDATE execution_pids SET alive = 0, last_seen_ms = MAX(last_seen_ms, ?1) WHERE exec_id = ?2 AND alive = 1",
+                    params![ts_ms, exec_id],
+                )
+                .map_err(|e| DscrError::Storage(e.to_string()))?;
+            } else {
+                let mut stmt = conn
+                    .prepare("SELECT pid FROM execution_pids WHERE exec_id = ?1 AND alive = 1")
+                    .map_err(|e| DscrError::Storage(e.to_string()))?;
+                let current: Vec<u32> = stmt
+                    .query_map(params![exec_id], |r| r.get::<_, i64>(0).map(|v| v as u32))
+                    .map_err(|e| DscrError::Storage(e.to_string()))?
+                    .collect::<Result<_, _>>()
+                    .map_err(|e| DscrError::Storage(e.to_string()))?;
+                drop(stmt);
+                for pid in current {
+                    if !still_alive_pids.contains(&pid) {
+                        conn.execute(
+                            "UPDATE execution_pids SET alive = 0, last_seen_ms = MAX(last_seen_ms, ?1) WHERE exec_id = ?2 AND pid = ?3",
+                            params![ts_ms, exec_id, pid as i64],
+                        )
+                        .map_err(|e| DscrError::Storage(e.to_string()))?;
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+
+    pub fn list_execution_pids(&self, exec_id: &str) -> DscrResult<Vec<TrackedPidRecord>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT exec_id, op_id, pid, ppid, role, comm, proc_start_time, first_seen_ms, last_seen_ms, alive
+                     FROM execution_pids WHERE exec_id = ?1 ORDER BY first_seen_ms ASC, pid ASC",
+                )
+                .map_err(|e| DscrError::Storage(e.to_string()))?;
+            let rows = stmt
+                .query_map(params![exec_id], map_tracked_pid)
+                .map_err(|e| DscrError::Storage(e.to_string()))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| DscrError::Storage(e.to_string()))?;
+            Ok(rows)
+        })
+    }
+
+    pub fn list_operation_pids(&self, op_id: &str) -> DscrResult<Vec<TrackedPidRecord>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT exec_id, op_id, pid, ppid, role, comm, proc_start_time, first_seen_ms, last_seen_ms, alive
+                     FROM execution_pids WHERE op_id = ?1 ORDER BY first_seen_ms ASC, pid ASC",
+                )
+                .map_err(|e| DscrError::Storage(e.to_string()))?;
+            let rows = stmt
+                .query_map(params![op_id], map_tracked_pid)
+                .map_err(|e| DscrError::Storage(e.to_string()))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| DscrError::Storage(e.to_string()))?;
+            Ok(rows)
+        })
+    }
+
+    pub fn lookup_pid_attribution(&self, pid: u32) -> DscrResult<Option<PidAttribution>> {
+        self.with_conn(|conn| {
+            conn.query_row(
+                "SELECT p.role, p.exec_id, p.op_id, o.graph_id, o.workspace, o.created_by, e.wrapper_id, e.wrapper_ids_json
+                 FROM execution_pids p
+                 JOIN operations o ON p.op_id = o.id
+                 JOIN executions e ON p.exec_id = e.id
+                 WHERE p.pid = ?1
+                 ORDER BY p.alive DESC, p.last_seen_ms DESC
+                 LIMIT 1",
+                params![pid as i64],
+                |r| {
+                    let wrapper_id: Option<String> = r.get(6)?;
+                    let wrapper_ids_json: Option<String> = r.get(7)?;
+                    let wrapper_ids = parse_wrapper_ids(wrapper_ids_json, wrapper_id.as_deref());
+                    Ok(PidAttribution {
+                        managed: true,
+                        role: r.get(0)?,
+                        exec_id: Some(r.get(1)?),
+                        op_id: Some(r.get(2)?),
+                        graph_id: Some(r.get(3)?),
+                        workspace: Some(r.get(4)?),
+                        created_by: Some(r.get(5)?),
+                        wrapper_id,
+                        wrapper_ids,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| DscrError::Storage(format!("lookup_pid_attribution: {e}")))
+        })
+    }
+
+    pub fn list_active_tracked_pid_attributions(&self) -> DscrResult<Vec<(u32, PidAttribution)>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT p.pid, p.role, p.exec_id, p.op_id, o.graph_id, o.workspace, o.created_by, e.wrapper_id, e.wrapper_ids_json
+                     FROM execution_pids p
+                     JOIN operations o ON p.op_id = o.id
+                     JOIN executions e ON p.exec_id = e.id
+                     WHERE p.alive = 1 OR e.state IN ('starting', 'running', 'orphaned_alive')
+                     ORDER BY p.last_seen_ms DESC",
+                )
+                .map_err(|e| DscrError::Storage(e.to_string()))?;
+            let rows = stmt
+                .query_map([], |r| {
+                    let pid = r.get::<_, i64>(0)? as u32;
+                    let wrapper_id: Option<String> = r.get(7)?;
+                    let wrapper_ids_json: Option<String> = r.get(8)?;
+                    let wrapper_ids = parse_wrapper_ids(wrapper_ids_json, wrapper_id.as_deref());
+                    let attr = PidAttribution {
+                        managed: true,
+                        role: r.get(1)?,
+                        exec_id: Some(r.get(2)?),
+                        op_id: Some(r.get(3)?),
+                        graph_id: Some(r.get(4)?),
+                        workspace: Some(r.get(5)?),
+                        created_by: Some(r.get(6)?),
+                        wrapper_id,
+                        wrapper_ids,
+                    };
+                    Ok((pid, attr))
+                })
+                .map_err(|e| DscrError::Storage(e.to_string()))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| DscrError::Storage(e.to_string()))?;
+            Ok(rows)
+        })
+    }
+
     // --- Export ---
 
     pub fn export_audit_bundle(&self, workspace: Option<&str>) -> DscrResult<AuditBundle> {
@@ -1118,7 +1410,7 @@ impl Store {
 
             let mut xstmt = conn
                 .prepare(
-                    "SELECT id, op_id, attempt, pid, pgid, proc_start_time, state, exit_code, exit_signal, terminated_by, stdout_bytes, stderr_bytes, pty_bytes, started_at_ms, ended_at_ms
+                    "SELECT id, op_id, attempt, pid, pgid, proc_start_time, state, exit_code, exit_signal, terminated_by, stdout_bytes, stderr_bytes, pty_bytes, wrapper_id, wrapper_ids_json, trace_bytes, started_at_ms, ended_at_ms
                      FROM executions ORDER BY started_at_ms DESC LIMIT 5000",
                 )
                 .map_err(|e| DscrError::Storage(e.to_string()))?;
@@ -1173,6 +1465,8 @@ pub fn map_operation_offset(r: &rusqlite::Row<'_>, off: usize) -> rusqlite::Resu
             pty_size: None,
             locks: vec![],
             allocate_port_envs: vec![],
+            wrapper: None,
+            wrappers: vec![],
         }),
         join_mode: JoinMode::parse(&join_str),
         state: OperationState::parse(&state_str),
@@ -1197,8 +1491,24 @@ pub fn map_execution(r: &rusqlite::Row<'_>) -> rusqlite::Result<Execution> {
     map_execution_offset(r, 0)
 }
 
+fn parse_wrapper_ids(json: Option<String>, legacy_id: Option<&str>) -> Vec<String> {
+    if let Some(raw) = json {
+        if let Ok(list) = serde_json::from_str::<Vec<String>>(&raw) {
+            if !list.is_empty() {
+                return list;
+            }
+        }
+    }
+    legacy_id
+        .map(|s| vec![s.to_string()])
+        .unwrap_or_default()
+}
+
 pub fn map_execution_offset(r: &rusqlite::Row<'_>, off: usize) -> rusqlite::Result<Execution> {
     let state_str: String = r.get(off + 6)?;
+    let wrapper_id: Option<String> = r.get(off + 13)?;
+    let wrapper_ids_json: Option<String> = r.get(off + 14)?;
+    let wrapper_ids = parse_wrapper_ids(wrapper_ids_json, wrapper_id.as_deref());
     Ok(Execution {
         id: r.get(off)?,
         op_id: r.get(off + 1)?,
@@ -1213,8 +1523,11 @@ pub fn map_execution_offset(r: &rusqlite::Row<'_>, off: usize) -> rusqlite::Resu
         stdout_bytes: r.get::<_, i64>(off + 10)? as u64,
         stderr_bytes: r.get::<_, i64>(off + 11)? as u64,
         pty_bytes: r.get::<_, i64>(off + 12)? as u64,
-        started_at_ms: r.get(off + 13)?,
-        ended_at_ms: r.get(off + 14)?,
+        wrapper_id,
+        wrapper_ids,
+        trace_bytes: r.get::<_, i64>(off + 15)? as u64,
+        started_at_ms: r.get(off + 16)?,
+        ended_at_ms: r.get(off + 17)?,
     })
 }
 
@@ -1238,7 +1551,7 @@ pub fn map_approval(r: &rusqlite::Row<'_>) -> rusqlite::Result<ApprovalRequest> 
 pub fn map_policy_request(r: &rusqlite::Row<'_>) -> rusqlite::Result<PolicyRequest> {
     let prefix_json: String = r.get(3)?;
     let interactive_int: Option<i64> = r.get(5)?;
-    let status_str: String = r.get(7)?;
+    let status_str: String = r.get(8)?;
     Ok(PolicyRequest {
         id: r.get(0)?,
         requested_by: r.get(1)?,
@@ -1246,13 +1559,29 @@ pub fn map_policy_request(r: &rusqlite::Row<'_>) -> rusqlite::Result<PolicyReque
         command_prefix: serde_json::from_str(&prefix_json).unwrap_or_default(),
         command_regex: r.get(4)?,
         interactive: interactive_int.map(|v| v != 0),
-        reason: r.get(6)?,
+        require_wrapper: r.get(6)?,
+        reason: r.get(7)?,
         status: ApprovalStatus::parse(&status_str),
-        decided_by: r.get(8)?,
-        decided_at_ms: r.get(9)?,
-        note: r.get(10)?,
-        applied_rule_id: r.get(11)?,
-        created_at_ms: r.get(12)?,
+        decided_by: r.get(9)?,
+        decided_at_ms: r.get(10)?,
+        note: r.get(11)?,
+        applied_rule_id: r.get(12)?,
+        created_at_ms: r.get(13)?,
+    })
+}
+
+pub fn map_tracked_pid(r: &rusqlite::Row<'_>) -> rusqlite::Result<TrackedPidRecord> {
+    Ok(TrackedPidRecord {
+        exec_id: r.get(0)?,
+        op_id: r.get(1)?,
+        pid: r.get::<_, i64>(2)? as u32,
+        ppid: r.get::<_, Option<i64>>(3)?.map(|v| v as u32),
+        role: r.get(4)?,
+        comm: r.get(5)?,
+        proc_start_time: r.get::<_, Option<i64>>(6)?.map(|v| v as u64),
+        first_seen_ms: r.get(7)?,
+        last_seen_ms: r.get(8)?,
+        alive: r.get::<_, i64>(9)? != 0,
     })
 }
 

@@ -7,6 +7,7 @@ import {
   type Operation,
   type PolicyRequest,
   type PolicyRule,
+  type WrapperStatusView,
 } from '../api/client';
 
 import type { PolicyRuleFilter } from '../urlState';
@@ -25,6 +26,7 @@ interface RuleDraft {
   prefixesText: string;
   commandRegex: string;
   interactiveMode: 'any' | 'false' | 'true';
+  requireWrapper: string;
   reason: string;
 }
 
@@ -36,6 +38,7 @@ function ruleToDraft(r: PolicyRule): RuleDraft {
     prefixesText: r.command_prefix.map((p) => p.join(' ')).join('\n'),
     commandRegex: r.command_regex ?? '',
     interactiveMode: r.interactive === true ? 'true' : r.interactive === false ? 'false' : 'any',
+    requireWrapper: r.require_wrapper ?? '',
     reason: r.reason ?? '',
   };
 }
@@ -62,6 +65,7 @@ function draftToPayload(d: RuleDraft) {
     command_prefix,
     command_regex: d.commandRegex.trim() || null,
     interactive,
+    require_wrapper: d.requireWrapper.trim() || null,
     reason: d.reason.trim() || null,
   };
 }
@@ -76,12 +80,17 @@ export const ApprovalQueue: React.FC<Props> = ({
   const [policyRequests, setPolicyRequests] = useState<PolicyRequest[]>([]);
   const [tokens, setTokens] = useState<AuthTokenRecord[]>([]);
   const [rules, setRules] = useState<PolicyRule[]>([]);
+  const [wrappers, setWrappers] = useState<WrapperStatusView[]>([]);
+  const [sectionTab, setSectionTab] = useState<'queue' | 'rules' | 'keys' | 'evaluator'>(() =>
+    ruleFilter !== 'all' ? 'rules' : 'queue'
+  );
   const setRuleFilter = onRuleFilterChange;
 
   // Coin agent key form
   const [agentPlatform, setAgentPlatform] = useState('claude-code');
   const [keyLabel, setKeyLabel] = useState('');
   const [preauthPrefixes, setPreauthPrefixes] = useState('git status\ncargo test');
+  const [keyRequireWrapper, setKeyRequireWrapper] = useState('');
   const [scopeToWorkspace, setScopeToWorkspace] = useState(true);
   const [coinedResult, setCoinedResult] = useState<{
     token: string;
@@ -98,6 +107,7 @@ export const ApprovalQueue: React.FC<Props> = ({
     prefixesText: 'npm test',
     commandRegex: '',
     interactiveMode: 'any',
+    requireWrapper: '',
     reason: '',
   });
   const [editingRuleId, setEditingRuleId] = useState<string | null>(null);
@@ -114,16 +124,18 @@ export const ApprovalQueue: React.FC<Props> = ({
   }, [workspace]);
 
   const load = async () => {
-    const [aprRes, preqRes, tokRes, ruleRes] = await Promise.all([
+    const [aprRes, preqRes, tokRes, ruleRes, wrapRes] = await Promise.all([
       api.listApprovals(false),
       api.listPolicyRequests(false),
       api.listTokens(),
       api.listPolicyRules(),
+      api.listWrappers().catch(() => ({ wrappers: [] as WrapperStatusView[] })),
     ]);
     setItems(aprRes.approvals);
     setPolicyRequests(preqRes.requests);
     setTokens(tokRes.tokens);
     setRules(ruleRes.rules);
+    setWrappers(wrapRes.wrappers);
   };
 
   useEffect(() => {
@@ -153,6 +165,7 @@ export const ApprovalQueue: React.FC<Props> = ({
       .map((command_prefix) => ({
         command_prefix,
         workspaces: scopeToWorkspace && workspace ? [workspace] : [],
+        require_wrapper: keyRequireWrapper || null,
       }));
     const res = await api.createToken({
       agent_platform: platform,
@@ -236,19 +249,83 @@ export const ApprovalQueue: React.FC<Props> = ({
   });
 
   const allowCount = rules.filter((r) => r.effect === 'allow').length;
+  const pendingApprovalCount =
+    items.filter((i) => i.approval.status === 'pending').length +
+    policyRequests.filter((r) => r.status === 'pending').length;
+  const activeTokenCount = tokens.filter((t) => !t.revoked_at_ms).length;
   const principalSuggestions = Array.from(
     new Set(['agent:*', ...tokens.filter((t) => !t.revoked_at_ms).map((t) => t.principal_id)])
   );
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-4">
       <datalist id="dscr-principal-suggestions">
         {principalSuggestions.map((p) => (
           <option key={p} value={p} />
         ))}
       </datalist>
 
-      {/* HITL Approval Queue */}
+      {/* Above-the-fold Approvals & Policy Section Tabs */}
+      <div className="flex flex-wrap items-center gap-1.5 border-b border-[var(--border)] pb-2">
+        {(
+          [
+            {
+              id: 'queue' as const,
+              label: 'Approvals & Preauth',
+              count: pendingApprovalCount,
+              warn: pendingApprovalCount > 0,
+            },
+            {
+              id: 'rules' as const,
+              label: 'Policy Rules',
+              count: rules.length,
+              warn: false,
+            },
+            {
+              id: 'keys' as const,
+              label: 'Agent Keys',
+              count: activeTokenCount,
+              warn: false,
+            },
+            {
+              id: 'evaluator' as const,
+              label: 'Dry-Run Evaluator',
+              count: null,
+              warn: false,
+            },
+          ] as const
+        ).map((t) => (
+          <button
+            key={t.id}
+            type="button"
+            onClick={() => setSectionTab(t.id)}
+            className={`inline-flex items-center gap-1.5 text-xs px-3 py-1.5 rounded-md border cursor-pointer ${
+              sectionTab === t.id
+                ? 'bg-[var(--accent)] text-slate-950 border-transparent font-semibold'
+                : 'border-[var(--border)] bg-[var(--surface)] hover:bg-[var(--surface-alt)]'
+            }`}
+          >
+            <span>{t.label}</span>
+            {t.count !== null && (
+              <span
+                className={`text-[10px] px-1.5 py-0.2 rounded-full font-mono ${
+                  sectionTab === t.id
+                    ? 'bg-slate-950/20 text-slate-950'
+                    : t.warn
+                    ? 'bg-amber-500/20 text-amber-300'
+                    : 'bg-[var(--surface-alt)] dscr-muted'
+                }`}
+              >
+                {t.count}
+              </span>
+            )}
+          </button>
+        ))}
+      </div>
+
+      {/* HITL Approval Queue & Preauthorization Requests */}
+      {sectionTab === 'queue' && (
+      <div className="space-y-4">
       <section className="dscr-card p-4 space-y-3">
         <h2 className="text-sm font-semibold flex items-center gap-2">
           <ShieldCheck className="w-4 h-4 text-[var(--accent)]" />
@@ -377,8 +454,11 @@ export const ApprovalQueue: React.FC<Props> = ({
           </div>
         )}
       </section>
+      </div>
+      )}
 
       {/* Standing Preapproval & Policy Rules */}
+      {sectionTab === 'rules' && (
       <section className="dscr-card p-4 space-y-4">
         <div className="flex flex-wrap items-start justify-between gap-2">
           <div>
@@ -500,12 +580,29 @@ export const ApprovalQueue: React.FC<Props> = ({
               />
             </div>
             <div className="md:col-span-3 space-y-1">
+              <label className="block text-[11px] dscr-muted">Require Wrapper (auto-applied)</label>
+              <select
+                value={newRule.requireWrapper}
+                onChange={(e) => setNewRule({ ...newRule, requireWrapper: e.target.value })}
+                className="w-full px-2.5 py-1.5 rounded bg-[var(--surface)] border border-[var(--border)] font-mono"
+              >
+                <option value="">None</option>
+                {wrappers
+                  .filter((w) => w.enabled)
+                  .map((w) => (
+                    <option key={w.id} value={w.id}>
+                      {w.name}
+                    </option>
+                  ))}
+              </select>
+            </div>
+            <div className="md:col-span-12 space-y-1">
               <label className="block text-[11px] dscr-muted">Reason (optional)</label>
               <input
                 value={newRule.reason}
                 onChange={(e) => setNewRule({ ...newRule, reason: e.target.value })}
                 className="w-full px-2.5 py-1.5 rounded bg-[var(--surface)] border border-[var(--border)]"
-                placeholder="Safe test command"
+                placeholder="Safe test command (sandboxed via jai)"
               />
             </div>
           </div>
@@ -675,6 +772,11 @@ export const ApprovalQueue: React.FC<Props> = ({
                           {r.interactive ? 'PTY only' : 'non-PTY only'}
                         </span>
                       )}
+                      {r.require_wrapper && (
+                        <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-violet-500/15 text-violet-300 border border-violet-500/35">
+                          requires:{r.require_wrapper}
+                        </span>
+                      )}
                     </div>
                     <div className="text-[11px] dscr-muted font-mono break-all">
                       {r.command_prefix.length > 0
@@ -713,8 +815,10 @@ export const ApprovalQueue: React.FC<Props> = ({
           )}
         </div>
       </section>
+      )}
 
       {/* Agent Keys (MCP) & Preauthorizations */}
+      {sectionTab === 'keys' && (
       <section className="dscr-card p-4 space-y-4">
         <div>
           <h3 className="text-sm font-semibold flex items-center gap-2">
@@ -760,14 +864,33 @@ export const ApprovalQueue: React.FC<Props> = ({
             />
           </div>
           <div className="md:col-span-12 flex flex-wrap items-center justify-between gap-2">
-            <label className="inline-flex items-center gap-1.5 dscr-muted cursor-pointer">
-              <input
-                type="checkbox"
-                checked={scopeToWorkspace}
-                onChange={(e) => setScopeToWorkspace(e.target.checked)}
-              />
-              <span>Scope preauthorizations to current workspace ({workspace || 'all'})</span>
-            </label>
+            <div className="flex flex-wrap items-center gap-3">
+              <label className="inline-flex items-center gap-1.5 dscr-muted cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={scopeToWorkspace}
+                  onChange={(e) => setScopeToWorkspace(e.target.checked)}
+                />
+                <span>Scope preauthorizations to current workspace ({workspace || 'all'})</span>
+              </label>
+              <label className="inline-flex items-center gap-1.5 dscr-muted">
+                <span>Require wrapper:</span>
+                <select
+                  value={keyRequireWrapper}
+                  onChange={(e) => setKeyRequireWrapper(e.target.value)}
+                  className="px-2 py-1 rounded bg-[var(--surface-alt)] border border-[var(--border)] font-mono text-[11px]"
+                >
+                  <option value="">None</option>
+                  {wrappers
+                    .filter((w) => w.enabled)
+                    .map((w) => (
+                      <option key={w.id} value={w.id}>
+                        {w.name}
+                      </option>
+                    ))}
+                </select>
+              </label>
+            </div>
             <button
               type="submit"
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded bg-[var(--accent)] text-slate-950 font-semibold cursor-pointer"
@@ -849,8 +972,10 @@ export const ApprovalQueue: React.FC<Props> = ({
           </div>
         )}
       </section>
+      )}
 
       {/* Policy Dry-Run Evaluator */}
+      {sectionTab === 'evaluator' && (
       <section className="dscr-card p-4 space-y-3">
         <h3 className="text-sm font-semibold">Policy Dry-Run Evaluator</h3>
         <form onSubmit={runPolicyTest} className="grid grid-cols-1 md:grid-cols-12 gap-2">
@@ -881,6 +1006,7 @@ export const ApprovalQueue: React.FC<Props> = ({
           </div>
         )}
       </section>
+      )}
     </div>
   );
 };

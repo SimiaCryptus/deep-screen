@@ -49,6 +49,8 @@ export interface PolicyRule {
   command_prefix: string[][];
   command_regex?: string | null;
   interactive?: boolean | null;
+  require_wrapper?: string | null;
+  require_wrapper_args?: string[];
   reason?: string | null;
 }
 
@@ -59,6 +61,7 @@ export interface PolicyRequest {
   command_prefix: string[][];
   command_regex?: string | null;
   interactive?: boolean | null;
+  require_wrapper?: string | null;
   reason: string;
   status: string;
   decided_by?: string | null;
@@ -75,6 +78,184 @@ export interface ListeningPort {
   pid: number;
 }
 
+export interface WrapperRequest {
+  id: string;
+  args?: string[];
+}
+
+export interface WrapperDefinition {
+  id: string;
+  name: string;
+  description: string;
+  binary: string;
+  args: string[];
+  default_extra_args: string[];
+  mode: 'wrap' | 'attach';
+  output_mode: 'file' | 'stdio' | 'none';
+  enabled: boolean;
+  allow_extra_args: boolean;
+  supports_interactive: boolean;
+  env: Record<string, string>;
+}
+
+export interface WrapperStatusView extends WrapperDefinition {
+  available: boolean;
+  resolved_path?: string | null;
+}
+
+export interface PidAttribution {
+  managed: boolean;
+  role: string;
+  exec_id?: string | null;
+  op_id?: string | null;
+  graph_id?: string | null;
+  workspace?: string | null;
+  created_by?: string | null;
+  wrapper_id?: string | null;
+  wrapper_ids?: string[];
+}
+
+export interface TrackedPidRecord {
+  exec_id: string;
+  op_id: string;
+  pid: number;
+  ppid?: number | null;
+  role: string;
+  comm: string;
+  proc_start_time?: number | null;
+  first_seen_ms: number;
+  last_seen_ms: number;
+  alive: boolean;
+}
+
+export interface ProcIoStats {
+  rchar: number;
+  wchar: number;
+  syscr: number;
+  syscw: number;
+  read_bytes: number;
+  write_bytes: number;
+  cancelled_write_bytes: number;
+}
+
+export interface ProcLimitEntry {
+  resource: string;
+  soft: string;
+  hard: string;
+  units?: string | null;
+}
+
+export interface ProcStatSummary {
+  state: string;
+  ppid?: number | null;
+  pgrp?: number | null;
+  session?: number | null;
+  tty_nr?: number | null;
+  utime_ticks: number;
+  stime_ticks: number;
+  num_threads: number;
+  starttime_ticks: number;
+  vsize_bytes: number;
+  rss_pages: number;
+}
+
+export interface ProcSnapshot {
+  pid: number;
+  captured_at_ms: number;
+  alive: boolean;
+  comm: string;
+  command: string[];
+  exe?: string | null;
+  cwd?: string | null;
+  stat?: ProcStatSummary | null;
+  status: Record<string, string>;
+  io?: ProcIoStats | null;
+  limits: ProcLimitEntry[];
+  cgroup: string[];
+  oom_score?: number | null;
+  oom_score_adj?: number | null;
+  fd_count: number;
+  thread_ids: number[];
+  environ?: Record<string, string> | null;
+  attribution: PidAttribution;
+}
+
+export interface PsEntry {
+  pid: number;
+  ppid?: number | null;
+  uid?: string | null;
+  state: string;
+  cpu_percent: number;
+  mem_percent: number;
+  rss_bytes: number;
+  vsz_bytes: number;
+  read_bytes: number;
+  written_bytes: number;
+  threads: number;
+  fd_count: number;
+  start_time_secs: number;
+  run_time_secs: number;
+  name: string;
+  command: string[];
+  cwd?: string | null;
+  exe?: string | null;
+  listening_ports: ListeningPort[];
+  attribution: PidAttribution;
+}
+
+export interface PsResponse {
+  captured_at_ms: number;
+  total: number;
+  processes: PsEntry[];
+}
+
+export interface SystemSummary {
+  cpu_count: number;
+  cpu_usage_percent: number;
+  load_avg: [number, number, number];
+  total_memory_bytes: number;
+  used_memory_bytes: number;
+  available_memory_bytes: number;
+  total_swap_bytes: number;
+  used_swap_bytes: number;
+  uptime_secs: number;
+  process_count: number;
+  supervised_process_count: number;
+}
+
+export interface TopResponse {
+  captured_at_ms: number;
+  sort_by: string;
+  system: SystemSummary;
+  processes: PsEntry[];
+}
+
+export interface SocketEndpointInfo {
+  protocol: string;
+  local_addr: string;
+  remote_addr?: string | null;
+  state: string;
+  inode: number;
+}
+
+export interface LsofEntry {
+  pid: number;
+  comm: string;
+  fd: string;
+  kind: string;
+  target: string;
+  flags?: string | null;
+  pos?: number | null;
+  socket?: SocketEndpointInfo | null;
+  attribution: PidAttribution;
+}
+
+export interface LsofResponse {
+  captured_at_ms: number;
+  total: number;
+  entries: LsofEntry[];
+}
+
 export interface Operation {
   id: string;
   graph_id: string;
@@ -88,6 +269,8 @@ export interface Operation {
     interactive: boolean;
     timeout_ms?: number | null;
     max_retries: number;
+    wrapper?: WrapperRequest | null;
+    wrappers?: WrapperRequest[];
   };
   join_mode: 'all' | 'any';
   state: string;
@@ -109,6 +292,9 @@ export interface Execution {
   stdout_bytes: number;
   stderr_bytes: number;
   pty_bytes: number;
+  wrapper_id?: string | null;
+  wrapper_ids?: string[];
+  trace_bytes?: number;
   started_at_ms: number;
   ended_at_ms?: number | null;
 }
@@ -167,6 +353,9 @@ export interface ExecutionSummary {
   ended_at_ms?: number | null;
   stdout_bytes: number;
   stderr_bytes: number;
+  wrapper_id?: string | null;
+  wrapper_ids?: string[];
+  trace_bytes?: number;
 }
 
 export interface EnvironmentSnapshot {
@@ -348,7 +537,12 @@ export const api = {
     agent_platform: string;
     label?: string;
     session_id?: string;
-    preauthorizations?: { command_prefix: string[]; workspaces?: string[]; reason?: string }[];
+    preauthorizations?: {
+      command_prefix: string[];
+      workspaces?: string[];
+      require_wrapper?: string | null;
+      reason?: string;
+    }[];
   }) => {
     const mode = await ensureConnectionMode();
     if (mode === 'demo') {
@@ -399,6 +593,8 @@ export const api = {
     command_prefix?: string[][];
     command_regex?: string | null;
     interactive?: boolean | null;
+    require_wrapper?: string | null;
+    require_wrapper_args?: string[];
     reason?: string | null;
   }) => {
     const mode = await ensureConnectionMode();
@@ -417,6 +613,8 @@ export const api = {
       command_prefix?: string[][];
       command_regex?: string | null;
       interactive?: boolean | null;
+      require_wrapper?: string | null;
+      require_wrapper_args?: string[];
       reason?: string | null;
     }
   ) => {
@@ -456,12 +654,17 @@ export const api = {
       body: JSON.stringify(body),
     });
   },
-  decidePolicyRequest: async (id: string, approve: boolean, note?: string) => {
+  decidePolicyRequest: async (
+    id: string,
+    approve: boolean,
+    note?: string,
+    requireWrapper?: string | null
+  ) => {
     const mode = await ensureConnectionMode();
     if (mode === 'demo') return demoApi.decidePolicyRequest(id, approve, note);
     return apiJson<PolicyRequest>(`/api/v1/policy/requests/${encodeURIComponent(id)}/decide`, {
       method: 'POST',
-      body: JSON.stringify({ approve, note }),
+      body: JSON.stringify({ approve, note, require_wrapper: requireWrapper || undefined }),
     });
   },
   workspaces: async () => {
@@ -495,6 +698,8 @@ export const api = {
     cwd?: string;
     workspace?: string;
     interactive?: boolean;
+    wrapper?: WrapperRequest;
+    wrappers?: WrapperRequest[];
     intent?: { summary: string; tags?: string[] };
     on_success?: { command: string[]; intent?: { summary: string } };
     on_failure?: { command: string[]; intent?: { summary: string } };
@@ -552,12 +757,174 @@ export const api = {
       body: JSON.stringify({ action }),
     });
   },
-  getLogs: async (execId: string, stream: 'stdout' | 'stderr' | 'pty' = 'stdout') => {
+  getLogs: async (execId: string, stream: 'stdout' | 'stderr' | 'pty' | 'trace' = 'stdout') => {
     const mode = await ensureConnectionMode();
     if (mode === 'demo') return demoApi.getLogs(execId, stream);
     return apiJson<{ exec_id: string; stream: string; text: string; total_bytes: number }>(
       `/api/v1/executions/${encodeURIComponent(execId)}/logs?stream=${stream}&tail_bytes=131072`
     );
+  },
+  getTrace: async (execId: string) => {
+    const mode = await ensureConnectionMode();
+    if (mode === 'demo') {
+      const r = await demoApi.getLogs(execId, 'trace');
+      return {
+        exec_id: execId,
+        op_id: '',
+        wrapper_id: null as string | null,
+        has_trace: r.total_bytes > 0,
+        offset: 0,
+        next_offset: r.total_bytes,
+        total_bytes: r.total_bytes,
+        text: r.text,
+      };
+    }
+    return apiJson<{
+      exec_id: string;
+      op_id: string;
+      wrapper_id?: string | null;
+      has_trace: boolean;
+      offset: number;
+      next_offset: number;
+      total_bytes: number;
+      text: string;
+    }>(`/api/v1/executions/${encodeURIComponent(execId)}/trace?tail_bytes=131072`);
+  },
+  listTraces: async (workspace?: string, wrapperId?: string) => {
+    const mode = await ensureConnectionMode();
+    if (mode === 'demo') return { traces: [] as ExecutionSummary[] };
+    const qs = new URLSearchParams();
+    if (workspace) qs.set('workspace', workspace);
+    if (wrapperId) qs.set('wrapper_id', wrapperId);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return apiJson<{ traces: ExecutionSummary[] }>(`/api/v1/traces${suffix}`);
+  },
+  listWrappers: async () => {
+    const mode = await ensureConnectionMode();
+    if (mode === 'demo') return demoApi.listWrappers();
+    return apiJson<{ wrappers: WrapperStatusView[] }>('/api/v1/wrappers');
+  },
+  upsertWrapper: async (def: WrapperDefinition) => {
+    const mode = await ensureConnectionMode();
+    if (mode === 'demo') return { wrapper: { ...def, available: true, resolved_path: `/usr/bin/${def.binary}` } };
+    return apiJson<{ wrapper: WrapperStatusView }>('/api/v1/wrappers', {
+      method: 'POST',
+      body: JSON.stringify(def),
+    });
+  },
+  deleteWrapper: async (id: string) => {
+    const mode = await ensureConnectionMode();
+    if (mode === 'demo') return { ok: true, deleted: id };
+    return apiJson<{ ok: boolean; deleted: string }>(`/api/v1/wrappers/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  },
+  resetWrappers: async () => {
+    const mode = await ensureConnectionMode();
+    if (mode === 'demo') return demoApi.listWrappers();
+    return apiJson<{ wrappers: WrapperStatusView[] }>('/api/v1/wrappers/reset', {
+      method: 'POST',
+    });
+  },
+  getProc: async (pid: number, includeEnv = false) => {
+    const mode = await ensureConnectionMode();
+    if (mode === 'demo') return demoApi.getProc(pid, includeEnv);
+    return apiJson<ProcSnapshot>(
+      `/api/v1/proc/${pid}?include_env=${includeEnv ? 'true' : 'false'}`
+    );
+  },
+  getExecutionPids: async (execId: string) => {
+    const mode = await ensureConnectionMode();
+    if (mode === 'demo') return demoApi.getExecutionPids(execId);
+    return apiJson<{ exec_id: string; pids: TrackedPidRecord[] }>(
+      `/api/v1/executions/${encodeURIComponent(execId)}/pids`
+    );
+  },
+  getExecutionProc: async (execId: string, includeEnv = false) => {
+    const mode = await ensureConnectionMode();
+    if (mode === 'demo') return demoApi.getExecutionProc(execId, includeEnv);
+    return apiJson<{ exec_id: string; processes: ProcSnapshot[] }>(
+      `/api/v1/executions/${encodeURIComponent(execId)}/proc?include_env=${includeEnv ? 'true' : 'false'}`
+    );
+  },
+  getExecutionLsof: async (
+    execId: string,
+    params?: { kind?: string; path_contains?: string; listening_only?: boolean; limit?: number }
+  ) => {
+    const mode = await ensureConnectionMode();
+    if (mode === 'demo') return demoApi.lsof({ ...params, exec_id: execId });
+    const qs = new URLSearchParams();
+    if (params?.kind) qs.set('kind', params.kind);
+    if (params?.path_contains) qs.set('path_contains', params.path_contains);
+    if (params?.listening_only) qs.set('listening_only', 'true');
+    if (params?.limit) qs.set('limit', String(params.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return apiJson<LsofResponse>(`/api/v1/executions/${encodeURIComponent(execId)}/lsof${suffix}`);
+  },
+  ps: async (params?: {
+    workspace?: string;
+    exec_id?: string;
+    op_id?: string;
+    graph_id?: string;
+    pid?: number;
+    state?: string;
+    search?: string;
+    supervised_only?: boolean;
+    sort?: string;
+    order?: 'asc' | 'desc';
+    limit?: number;
+  }) => {
+    const mode = await ensureConnectionMode();
+    if (mode === 'demo') return demoApi.ps(params);
+    const qs = new URLSearchParams();
+    if (params) {
+      for (const [k, v] of Object.entries(params)) {
+        if (v !== undefined && v !== null && v !== '') qs.set(k, String(v));
+      }
+    }
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return apiJson<PsResponse>(`/api/v1/ps${suffix}`);
+  },
+  top: async (params?: {
+    sort_by?: string;
+    limit?: number;
+    workspace?: string;
+    exec_id?: string;
+    supervised_only?: boolean;
+    sample_ms?: number;
+  }) => {
+    const mode = await ensureConnectionMode();
+    if (mode === 'demo') return demoApi.top(params);
+    const qs = new URLSearchParams();
+    if (params) {
+      for (const [k, v] of Object.entries(params)) {
+        if (v !== undefined && v !== null && v !== '') qs.set(k, String(v));
+      }
+    }
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return apiJson<TopResponse>(`/api/v1/top${suffix}`);
+  },
+  lsof: async (params?: {
+    pid?: number;
+    exec_id?: string;
+    op_id?: string;
+    workspace?: string;
+    kind?: string;
+    path_contains?: string;
+    listening_only?: boolean;
+    supervised_only?: boolean;
+    limit?: number;
+  }) => {
+    const mode = await ensureConnectionMode();
+    if (mode === 'demo') return demoApi.lsof(params);
+    const qs = new URLSearchParams();
+    if (params) {
+      for (const [k, v] of Object.entries(params)) {
+        if (v !== undefined && v !== null && v !== '') qs.set(k, String(v));
+      }
+    }
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return apiJson<LsofResponse>(`/api/v1/lsof${suffix}`);
   },
   listApprovals: async (pendingOnly = false) => {
     const mode = await ensureConnectionMode();
@@ -566,12 +933,23 @@ export const api = {
       `/api/v1/approvals?pending_only=${pendingOnly}`
     );
   },
-  decideApproval: async (id: string, approve: boolean, note?: string, saveRule = false) => {
+  decideApproval: async (
+    id: string,
+    approve: boolean,
+    note?: string,
+    saveRule = false,
+    requireWrapper?: string | null
+  ) => {
     const mode = await ensureConnectionMode();
     if (mode === 'demo') return demoApi.decideApproval(id, approve, note, saveRule);
     return apiJson<ApprovalRequest>(`/api/v1/approvals/${encodeURIComponent(id)}/decide`, {
       method: 'POST',
-      body: JSON.stringify({ approve, note, save_rule: saveRule }),
+      body: JSON.stringify({
+        approve,
+        note,
+        save_rule: saveRule,
+        require_wrapper: requireWrapper || undefined,
+      }),
     });
   },
   evaluatePolicy: async (body: {

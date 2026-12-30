@@ -166,7 +166,7 @@ export const TerminalView: React.FC<Props> = ({
         </div>
 
         <div className="flex items-center gap-1.5">
-          {(['live', 'stdout', 'stderr', 'pty'] as const).map((tab) => (
+          {(['live', 'stdout', 'stderr', 'pty', 'trace'] as const).map((tab) => (
             <button
               key={tab}
               onClick={() => onStreamTabChange(tab)}

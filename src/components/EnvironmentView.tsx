@@ -1,5 +1,6 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
+  Activity,
   AlertTriangle,
   Check,
   Clock,
@@ -12,7 +13,12 @@ import {
   Terminal,
   X,
 } from 'lucide-react';
-import { api, type EnvironmentSnapshot, type PresetCommand } from '../api/client';
+import {
+  api,
+  type EnvironmentSnapshot,
+  type PresetCommand,
+  type WrapperStatusView,
+} from '../api/client';
 
 interface Props {
   env: EnvironmentSnapshot | null;
@@ -21,6 +27,7 @@ interface Props {
   onRefresh: () => void;
   onInspectExec: (execId: string) => void;
   onInspectGraph: (graphId: string) => void;
+  onInspectProcess?: (pid: number | null, execId?: string | null) => void;
 }
 
 export const EnvironmentView: React.FC<Props> = ({
@@ -30,23 +37,42 @@ export const EnvironmentView: React.FC<Props> = ({
   onRefresh,
   onInspectExec,
   onInspectGraph,
+  onInspectProcess,
 }) => {
   const [cmdInput, setCmdInput] = useState('');
   const [intentInput, setIntentInput] = useState('');
   const [interactive, setInteractive] = useState(false);
+  const [selectedWrapperIds, setSelectedWrapperIds] = useState<string[]>([]);
+  const [wrappers, setWrappers] = useState<WrapperStatusView[]>([]);
+  const [envTab, setEnvTab] = useState<'active' | 'pending' | 'history' | 'external'>('active');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    void api
+      .listWrappers()
+      .then((res) => setWrappers(res.wrappers ?? []))
+      .catch(() => setWrappers([]));
+  }, []);
+
+  const toggleWrapper = (id: string) => {
+    setSelectedWrapperIds((prev) =>
+      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
+    );
+  };
 
   const launchCommand = async (argv: string[], intent: string, isPty: boolean) => {
     if (argv.length === 0) return;
     setBusy(true);
     setError(null);
     try {
+      const wrapperReqs = selectedWrapperIds.map((id) => ({ id }));
       await api.submitOperation({
         command: argv,
         cwd: workspace,
         workspace,
         interactive: isPty,
+        wrappers: wrapperReqs.length > 0 ? wrapperReqs : undefined,
         intent: { summary: intent || `Launched from Web UI: ${argv.join(' ')}` },
       });
       setCmdInput('');
@@ -124,6 +150,34 @@ export const EnvironmentView: React.FC<Props> = ({
           </button>
         </form>
 
+        {wrappers.some((w) => w.enabled) && (
+          <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+            <span className="text-[11px] dscr-muted mr-1">Wrappers (composable):</span>
+            {wrappers
+              .filter((w) => w.enabled)
+              .map((w) => {
+                const active = selectedWrapperIds.includes(w.id);
+                return (
+                  <button
+                    key={w.id}
+                    type="button"
+                    onClick={() => toggleWrapper(w.id)}
+                    title={w.description}
+                    className={`text-[11px] font-mono px-2 py-0.5 rounded-full border cursor-pointer ${
+                      active
+                        ? 'bg-violet-500/25 text-violet-200 border-violet-400 font-semibold'
+                        : 'bg-[var(--surface-alt)] border-[var(--border)] dscr-muted hover:text-[var(--text)]'
+                    }`}
+                  >
+                    {active ? '✓ ' : '+ '}
+                    {w.name}
+                    {w.available ? '' : ' (missing)'}
+                  </button>
+                );
+              })}
+          </div>
+        )}
+
         {presets.length > 0 && (
           <div className="mt-3 flex flex-wrap gap-1.5">
             {presets.map((p) => (
@@ -142,13 +196,72 @@ export const EnvironmentView: React.FC<Props> = ({
         {error && <p className="mt-2 text-xs text-[var(--danger)]">{error}</p>}
       </section>
 
+      {/* Above-the-fold Environment Section Tabs */}
+      <div className="flex flex-wrap items-center gap-1.5 border-b border-[var(--border)] pb-2">
+        {(
+          [
+            {
+              id: 'active' as const,
+              label: 'Active Executions',
+              count: env?.active_executions.length ?? 0,
+              warn: false,
+            },
+            {
+              id: 'pending' as const,
+              label: 'Pending & Approvals',
+              count: env?.pending_operations.length ?? 0,
+              warn: (env?.pending_approvals.length ?? 0) > 0,
+            },
+            {
+              id: 'history' as const,
+              label: 'Recent History',
+              count: (env?.recent_failures.length ?? 0) + (env?.recent_completed.length ?? 0),
+              warn: (env?.recent_failures.length ?? 0) > 0,
+            },
+            {
+              id: 'external' as const,
+              label: 'External Processes',
+              count: env?.external_observed.length ?? 0,
+              warn: false,
+            },
+          ] as const
+        ).map((t) => (
+          <button
+            key={t.id}
+            type="button"
+            onClick={() => setEnvTab(t.id)}
+            className={`inline-flex items-center gap-1.5 text-xs px-3 py-1.5 rounded-md border cursor-pointer ${
+              envTab === t.id
+                ? 'bg-[var(--accent)] text-slate-950 border-transparent font-semibold'
+                : 'border-[var(--border)] bg-[var(--surface)] hover:bg-[var(--surface-alt)]'
+            }`}
+          >
+            <span>{t.label}</span>
+            <span
+              className={`text-[10px] px-1.5 py-0.2 rounded-full font-mono ${
+                envTab === t.id
+                  ? 'bg-slate-950/20 text-slate-950'
+                  : t.warn
+                  ? 'bg-amber-500/20 text-amber-300'
+                  : 'bg-[var(--surface-alt)] dscr-muted'
+              }`}
+            >
+              {t.count}
+            </span>
+          </button>
+        ))}
+      </div>
+
       {/* Pending Operations & Approvals */}
-      {env && (env.pending_operations.length > 0 || env.pending_approvals.length > 0) && (
+      {envTab === 'pending' && (
         <section className="dscr-card p-4 border-amber-500/40 space-y-3">
           <h2 className="text-sm font-semibold flex items-center gap-2 text-amber-300">
             <Clock className="w-4 h-4" />
-            Pending Operations &amp; Approvals ({env.pending_operations.length})
+            Pending Operations &amp; Approvals ({env?.pending_operations.length ?? 0})
           </h2>
+          {!env || env.pending_operations.length === 0 ? (
+            <p className="text-xs dscr-muted">No pending operations or approvals in this workspace.</p>
+          ) : (
           <div className="space-y-2">
             {env.pending_operations.map((op) => {
               const apr = env.pending_approvals.find((a) => a.op_id === op.id);
@@ -210,10 +323,12 @@ export const EnvironmentView: React.FC<Props> = ({
               );
             })}
           </div>
+          )}
         </section>
       )}
 
       {/* Active Supervised Executions */}
+      {envTab === 'active' && (
       <section className="dscr-card p-4">
         <h2 className="text-sm font-semibold mb-3">
           Active Supervised Executions ({env?.active_executions.length ?? 0})
@@ -248,6 +363,23 @@ export const EnvironmentView: React.FC<Props> = ({
                   <span className="inline-flex items-center gap-1">
                     <Cpu className="w-3 h-3" /> {(item.memory_bytes / 1048576).toFixed(1)} MiB
                   </span>
+                  {(item.execution.wrapper_ids?.length
+                    ? item.execution.wrapper_ids
+                    : item.execution.wrapper_id
+                    ? [item.execution.wrapper_id]
+                    : []
+                  ).map((wid) => (
+                    <span
+                      key={wid}
+                      className="font-mono px-1.5 py-0.5 rounded bg-violet-500/15 text-violet-300 border border-violet-500/30"
+                    >
+                      {wid.startsWith('jai') ? 'sandbox:' : 'trace:'}
+                      {wid}
+                      {!wid.startsWith('jai') && item.execution.trace_bytes
+                        ? ` (${item.execution.trace_bytes} B)`
+                        : ''}
+                    </span>
+                  ))}
                   {item.controlled_by && (
                     <span className="text-amber-300">Controlled by {item.controlled_by}</span>
                   )}
@@ -282,6 +414,16 @@ export const EnvironmentView: React.FC<Props> = ({
                   >
                     <GitBranch className="w-3.5 h-3.5" /> Graph
                   </button>
+                  {onInspectProcess && (
+                    <button
+                      onClick={() =>
+                        onInspectProcess(item.execution.pid ?? null, item.execution.id)
+                      }
+                      className="inline-flex items-center gap-1 text-xs px-2.5 py-1 rounded bg-[var(--surface)] border border-[var(--border)] hover:border-[var(--accent)] cursor-pointer"
+                    >
+                      <Activity className="w-3.5 h-3.5" /> /proc
+                    </button>
+                  )}
                   <button
                     onClick={() => void stopExec(item.execution.id)}
                     className="ml-auto inline-flex items-center gap-1 text-xs px-2.5 py-1 rounded bg-rose-500/15 text-rose-300 border border-rose-500/30 hover:bg-rose-500/25 cursor-pointer"
@@ -294,8 +436,10 @@ export const EnvironmentView: React.FC<Props> = ({
           </div>
         )}
       </section>
+      )}
 
       {/* Recent Failures & Completed */}
+      {envTab === 'history' && (
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         <section className="dscr-card p-4">
           <h3 className="text-sm font-semibold mb-2 flex items-center gap-1.5">
@@ -346,6 +490,12 @@ export const EnvironmentView: React.FC<Props> = ({
                     <div className="font-mono truncate">{c.command.join(' ')}</div>
                     <div className="text-[11px] dscr-muted">
                       {c.state} (exit {c.exit_code ?? '—'}) · {c.created_by}
+                      {c.wrapper_id && (
+                        <span className="ml-1.5 font-mono text-violet-300">
+                          [{c.wrapper_id}
+                          {c.trace_bytes ? ` · ${c.trace_bytes} B` : ''}]
+                        </span>
+                      )}
                     </div>
                   </div>
                   <div className="flex gap-1.5 shrink-0">
@@ -368,18 +518,24 @@ export const EnvironmentView: React.FC<Props> = ({
           )}
         </section>
       </div>
+      )}
 
       {/* Externally Observed Processes */}
-      <section className="dscr-card p-4">
-        <details>
-          <summary className="text-sm font-semibold cursor-pointer">
-            Externally Observed OS Processes ({env?.external_observed.length ?? 0}) —{' '}
-            <span className="text-xs font-normal dscr-muted">
-              Unmanaged by Deep Screen (no agent provenance claimed)
-            </span>
-          </summary>
-          <div className="mt-3 space-y-1.5">
-            {env?.external_observed.map((p) => (
+      {envTab === 'external' && (
+      <section className="dscr-card p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 className="text-sm font-semibold">
+            Externally Observed OS Processes ({env?.external_observed.length ?? 0})
+          </h2>
+          <span className="text-xs dscr-muted">
+            Unmanaged by Deep Screen (no agent provenance claimed)
+          </span>
+        </div>
+        {!env || env.external_observed.length === 0 ? (
+          <p className="text-xs dscr-muted">No unmanaged OS processes observed in this workspace.</p>
+        ) : (
+          <div className="space-y-1.5 max-h-[calc(100vh-21rem)] overflow-auto">
+            {env.external_observed.map((p) => (
               <div
                 key={p.pid}
                 className="flex items-center justify-between text-xs p-2 rounded bg-[var(--surface-alt)] border border-[var(--border)]"
@@ -387,14 +543,25 @@ export const EnvironmentView: React.FC<Props> = ({
                 <div className="font-mono truncate">
                   PID {p.pid}: {p.command.length > 0 ? p.command.join(' ') : p.name}
                 </div>
-                <span className="text-[10px] px-2 py-0.5 rounded bg-slate-500/20 dscr-muted shrink-0">
-                  {p.attribution}
-                </span>
+                <div className="flex items-center gap-2 shrink-0">
+                  {onInspectProcess && (
+                    <button
+                      onClick={() => onInspectProcess(p.pid, null)}
+                      className="text-[11px] px-2 py-0.5 rounded border border-[var(--border)] hover:border-[var(--accent)] cursor-pointer"
+                    >
+                      /proc
+                    </button>
+                  )}
+                  <span className="text-[10px] px-2 py-0.5 rounded bg-slate-500/20 dscr-muted">
+                    {p.attribution}
+                  </span>
+                </div>
               </div>
             ))}
           </div>
-        </details>
+        )}
       </section>
+      )}
     </div>
   );
 };

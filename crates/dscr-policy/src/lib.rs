@@ -1,4 +1,6 @@
-use dscr_core::{DscrError, DscrResult, PolicyDecision, PolicyEffect, Principal, PrincipalKind};
+use dscr_core::{
+    DscrError, DscrResult, PolicyDecision, PolicyEffect, Principal, PrincipalKind, WrapperRequest,
+};
 use globset::Glob;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -61,6 +63,10 @@ pub struct PolicyRule {
     pub command_regex: Option<String>,
     #[serde(default)]
     pub interactive: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub require_wrapper: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub require_wrapper_args: Vec<String>,
     #[serde(default)]
     pub reason: Option<String>,
 }
@@ -105,6 +111,8 @@ impl Default for PolicyConfig {
                         r"^rm\s+.*-[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*\s+(/|~|\$HOME)(\s|$)".into(),
                     ),
                     interactive: None,
+                    require_wrapper: None,
+                    require_wrapper_args: vec![],
                     reason: Some("Recursive root or home directory deletion is prohibited".into()),
                 },
                 PolicyRule {
@@ -119,6 +127,8 @@ impl Default for PolicyConfig {
                     ],
                     command_regex: None,
                     interactive: None,
+                    require_wrapper: None,
+                    require_wrapper_args: vec![],
                     reason: Some("Arbitrary shell invocation requires human review".into()),
                 },
                 PolicyRule {
@@ -134,6 +144,8 @@ impl Default for PolicyConfig {
                     ],
                     command_regex: None,
                     interactive: None,
+                    require_wrapper: None,
+                    require_wrapper_args: vec![],
                     reason: Some("Read-only git inspection is allowed".into()),
                 },
             ],
@@ -254,6 +266,15 @@ impl PolicyEngine {
             if !rule_matches(rule, principal, workspace, command, &joined, interactive) {
                 continue;
             }
+            let required_wrapper = rule
+                .require_wrapper
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|id| WrapperRequest {
+                    id: id.to_string(),
+                    args: rule.require_wrapper_args.clone(),
+                });
             let decision = PolicyDecision {
                 effect: rule.effect,
                 matched_rule: rule.id.clone(),
@@ -261,6 +282,7 @@ impl PolicyEngine {
                     .reason
                     .clone()
                     .unwrap_or_else(|| format!("Matched policy rule '{}'", rule.id)),
+                required_wrapper,
             };
             match rule.effect {
                 PolicyEffect::Deny => return decision,
@@ -296,6 +318,7 @@ impl PolicyEngine {
                 PolicyEffect::Ask => "Requires human approval under default agent policy".into(),
                 PolicyEffect::Deny => "Denied by default policy".into(),
             },
+            required_wrapper: None,
         }
     }
 
@@ -310,6 +333,7 @@ impl PolicyEngine {
                 effect: cfg.defaults.human_signal_any,
                 matched_rule: "default:human_signal_any".into(),
                 reason: "Humans may signal any supervised execution".into(),
+                required_wrapper: None,
             };
         }
         let is_owner = principal.id == owner_principal_id;
@@ -330,6 +354,7 @@ impl PolicyEngine {
             } else {
                 format!("Signalling another principal's ({owner_principal_id}) execution requires approval")
             },
+            required_wrapper: None,
         }
     }
 

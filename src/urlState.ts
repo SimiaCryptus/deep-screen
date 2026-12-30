@@ -1,5 +1,6 @@
-export type Tab = 'environment' | 'graph' | 'terminal' | 'approvals' | 'audit' | 'chat';
-export type TerminalStreamTab = 'live' | 'stdout' | 'stderr' | 'pty';
+export type Tab = 'environment' | 'processes' | 'graph' | 'terminal' | 'approvals' | 'audit' | 'chat';
+export type TerminalStreamTab = 'live' | 'stdout' | 'stderr' | 'pty' | 'trace';
+export type ProcessInspectorSubTab = 'top' | 'ps' | 'lsof' | 'proc';
 export type PolicyRuleFilter = 'all' | 'allow' | 'guard';
 
 export interface UiUrlState {
@@ -9,6 +10,8 @@ export interface UiUrlState {
   opId: string | null;
   execId: string | null;
   stream: TerminalStreamTab;
+  processSubTab: ProcessInspectorSubTab;
+  pid: number | null;
   chatSessionId: string | null;
   ruleFilter: PolicyRuleFilter;
   auditQuery: string;
@@ -22,12 +25,14 @@ export interface BreadcrumbItem {
   patch: Partial<UiUrlState>;
 }
 
-const VALID_TABS = new Set<Tab>(['environment', 'graph', 'terminal', 'approvals', 'audit', 'chat']);
-const VALID_STREAMS = new Set<TerminalStreamTab>(['live', 'stdout', 'stderr', 'pty']);
+const VALID_TABS = new Set<Tab>(['environment', 'processes', 'graph', 'terminal', 'approvals', 'audit', 'chat']);
+const VALID_STREAMS = new Set<TerminalStreamTab>(['live', 'stdout', 'stderr', 'pty', 'trace']);
+const VALID_PROCESS_SUBTABS = new Set<ProcessInspectorSubTab>(['top', 'ps', 'lsof', 'proc']);
 const VALID_RULE_FILTERS = new Set<PolicyRuleFilter>(['all', 'allow', 'guard']);
 
 export const TAB_LABELS: Record<Tab, string> = {
   environment: 'Environment',
+  processes: 'Process Inspector',
   graph: 'Execution Graph',
   terminal: 'Terminal & Logs',
   approvals: 'Approvals & Policy',
@@ -42,6 +47,8 @@ export const DEFAULT_UI_STATE: UiUrlState = {
   opId: null,
   execId: null,
   stream: 'live',
+  processSubTab: 'top',
+  pid: null,
   chatSessionId: null,
   ruleFilter: 'all',
   auditQuery: '',
@@ -79,7 +86,16 @@ export function parseUiUrlState(hash: string, search = ''): UiUrlState {
     result.tab = candidateTab as Tab;
   }
 
-  if (result.tab === 'graph') {
+  if (result.tab === 'processes') {
+    const sub = segments[1] ?? getParam('view');
+    if (sub && VALID_PROCESS_SUBTABS.has(sub as ProcessInspectorSubTab)) {
+      result.processSubTab = sub as ProcessInspectorSubTab;
+    }
+    const rawPid = segments[2] ?? getParam('pid');
+    if (rawPid && /^\d+$/.test(rawPid)) {
+      result.pid = Number(rawPid);
+    }
+  } else if (result.tab === 'graph') {
     const graphId = segments[1] ?? getParam('graph');
     const opId = segments[2] ?? getParam('op');
     if (graphId) result.graphId = graphId;
@@ -120,7 +136,19 @@ export function serializeUiUrlHash(state: UiUrlState): string {
     params.set('ws', state.workspace);
   }
 
-  if (state.tab === 'graph') {
+  if (state.tab === 'processes') {
+    if (state.processSubTab && state.processSubTab !== 'top') {
+      segments.push(encodeURIComponent(state.processSubTab));
+    } else if (state.pid !== null) {
+      segments.push('proc');
+    }
+    if (state.pid !== null) {
+      segments.push(String(state.pid));
+    }
+    if (state.execId) {
+      params.set('exec', state.execId);
+    }
+  } else if (state.tab === 'graph') {
     if (state.graphId) {
       segments.push(encodeURIComponent(state.graphId));
       if (state.opId) {
@@ -180,7 +208,9 @@ export function buildBreadcrumbs(
     id: `tab:${state.tab}`,
     label: TAB_LABELS[state.tab],
     patch:
-      state.tab === 'graph'
+      state.tab === 'processes'
+        ? { tab: 'processes', processSubTab: 'top', pid: null }
+        : state.tab === 'graph'
         ? { tab: 'graph', graphId: null, opId: null }
         : state.tab === 'terminal'
         ? { tab: 'terminal', execId: null, stream: 'live' }
@@ -193,7 +223,27 @@ export function buildBreadcrumbs(
         : { tab: 'environment' },
   });
 
-  if (state.tab === 'graph' && state.graphId) {
+  if (state.tab === 'processes') {
+    const subLabel: Record<ProcessInspectorSubTab, string> = {
+      top: 'Top',
+      ps: 'PS',
+      lsof: 'LSOF',
+      proc: '/proc',
+    };
+    crumbs.push({
+      id: `proc-sub:${state.processSubTab}`,
+      label: subLabel[state.processSubTab],
+      patch: { tab: 'processes', processSubTab: state.processSubTab, pid: null },
+    });
+    if (state.pid !== null) {
+      crumbs.push({
+        id: `pid:${state.pid}`,
+        label: `PID ${state.pid}`,
+        mono: true,
+        patch: { tab: 'processes', processSubTab: 'proc', pid: state.pid },
+      });
+    }
+  } else if (state.tab === 'graph' && state.graphId) {
     crumbs.push({
       id: `graph:${state.graphId}`,
       label: state.graphId,

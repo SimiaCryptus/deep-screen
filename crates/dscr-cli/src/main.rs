@@ -7,13 +7,14 @@ use dscr_chat::{
     create_session, discover_providers, list_provider_models, run_chat_turn, ChatStreamEvent,
 };
 use dscr_core::{
-    new_id, new_secret_token, now_ms, Intent, JoinMode, LogStream, OperationState, Principal,
-    SubmitOperationRequest,
+    new_id, new_secret_token, now_ms, Intent, JoinMode, LogStream, LsofQuery, OperationState,
+    Principal, PsQuery, SubmitOperationRequest, TopQuery, WrapperRequest,
 };
 use dscr_graph::Engine;
 use dscr_mcp::handle_jsonrpc;
 use dscr_policy::PolicyEngine;
 use dscr_store::Store;
+use dscr_supervisor::WrapperRegistry;
 use plugins::PluginRegistry;
 use serde_json::Value;
 use server::{
@@ -40,6 +41,10 @@ struct Cli {
     /// Override policy TOML file (default: ~/.config/deep-screen/policy.toml)
     #[arg(long, env = "DEEP_SCREEN_POLICY")]
     policy: Option<PathBuf>,
+
+    /// Override wrappers TOML file (default: ~/.config/deep-screen/wrappers.toml)
+    #[arg(long, env = "DEEP_SCREEN_WRAPPERS")]
+    wrappers: Option<PathBuf>,
 
     /// Daemon HTTP base URL for client commands
     #[arg(long, env = "DEEP_SCREEN_URL", default_value = "http://127.0.0.1:7890")]
@@ -80,14 +85,65 @@ enum Commands {
         /// Agent bearer token (for authenticating against a running daemon)
         #[arg(long, env = "DEEP_SCREEN_TOKEN")]
         token: Option<String>,
+        /// Optional wrapper id(s), repeatable and composable outermost-to-innermost (e.g. --wrapper strace --wrapper jai_strict)
+        #[arg(long = "wrapper")]
+        wrappers: Vec<String>,
+        /// Extra argument(s) passed to the first configured wrapper (repeatable)
+        #[arg(long = "wrapper-arg")]
+        wrapper_args: Vec<String>,
         /// Command and arguments
         #[arg(last = true, required = true)]
         cmd: Vec<String>,
     },
-    /// List active or recent operations
+    /// List configured tracing wrappers and host availability
+    Wrappers,
+    /// List active or recent operations, or ps-style OS process summaries (--sys)
     Ps {
         #[arg(long)]
         all: bool,
+        /// Show ps-style OS process summaries correlated with Deep Screen executions
+        #[arg(long)]
+        sys: bool,
+        #[arg(long)]
+        supervised_only: bool,
+        #[arg(long)]
+        sort: Option<String>,
+        #[arg(long)]
+        limit: Option<usize>,
+    },
+    /// Run a top-like system & process resource query
+    Top {
+        #[arg(long, default_value = "cpu")]
+        sort_by: String,
+        #[arg(long, default_value_t = 25)]
+        limit: usize,
+        #[arg(long)]
+        supervised_only: bool,
+        #[arg(long, default_value_t = 150)]
+        sample_ms: u64,
+    },
+    /// Inspect open files, pipes, and TCP/UDP/Unix sockets (lsof-style)
+    Lsof {
+        #[arg(long)]
+        pid: Option<u32>,
+        #[arg(long)]
+        exec_id: Option<String>,
+        #[arg(long)]
+        kind: Option<String>,
+        #[arg(long)]
+        path_contains: Option<String>,
+        #[arg(long)]
+        listening_only: bool,
+        #[arg(long)]
+        supervised_only: bool,
+        #[arg(long, default_value_t = 200)]
+        limit: usize,
+    },
+    /// Inspect detailed /proc/<pid> data correlated with Deep Screen executions
+    Proc {
+        pid: u32,
+        #[arg(long)]
+        include_env: bool,
     },
     /// Show historical logs for an execution
     Logs {
@@ -96,6 +152,8 @@ enum Commands {
         stderr: bool,
         #[arg(long)]
         pty: bool,
+        #[arg(long)]
+        trace: bool,
     },
     /// Inspect an execution graph
     Graph { graph_id: String },
@@ -108,6 +166,9 @@ enum Commands {
         note: Option<String>,
         #[arg(long)]
         save_rule: bool,
+        /// Optional wrapper id (e.g. jai, jai_strict) to require for this approval and saved rule
+        #[arg(long)]
+        require_wrapper: Option<String>,
         /// Skip interactive y/N confirmation prompt (still requires an interactive TTY)
         #[arg(short = 'y', long)]
         yes: bool,
@@ -204,6 +265,18 @@ fn default_policy_path() -> PathBuf {
     PathBuf::from(home).join(".config/deep-screen/policy.toml")
 }
 
+fn default_wrappers_path() -> PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+        if !xdg.trim().is_empty() {
+            return PathBuf::from(xdg).join("deep-screen/wrappers.toml");
+        }
+    }
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .unwrap_or_else(|_| ".".into());
+    PathBuf::from(home).join(".config/deep-screen/wrappers.toml")
+}
+
 fn resolved_data_dir(data_dir: Option<PathBuf>) -> PathBuf {
     data_dir.unwrap_or_else(default_data_dir)
 }
@@ -236,12 +309,18 @@ fn read_human_token_file(data_dir: Option<PathBuf>) -> Option<String> {
     }
 }
 
-fn init_engine(data_dir: Option<PathBuf>, policy_path: Option<PathBuf>) -> Result<Arc<Engine>> {
+fn init_engine(
+    data_dir: Option<PathBuf>,
+    policy_path: Option<PathBuf>,
+    wrappers_path: Option<PathBuf>,
+) -> Result<Arc<Engine>> {
     let dir = resolved_data_dir(data_dir);
     let pol = policy_path.unwrap_or_else(default_policy_path);
+    let wrp = wrappers_path.unwrap_or_else(default_wrappers_path);
     let store = Arc::new(Store::open(&dir)?);
     let policy = Arc::new(PolicyEngine::load_or_default(Some(pol))?);
-    Ok(Engine::new(store, policy))
+    let wrappers = Arc::new(WrapperRegistry::load_or_default(Some(wrp))?);
+    Ok(Engine::with_wrappers(store, policy, wrappers))
 }
 
 #[tokio::main]
@@ -274,7 +353,7 @@ async fn main() -> Result<()> {
                     }
                 }
                 let plugin_infos = plugin_registry.list_info(default_ui.as_deref());
-                let engine = init_engine(cli.data_dir.clone(), cli.policy)?;
+                let engine = init_engine(cli.data_dir.clone(), cli.policy, cli.wrappers)?;
                 let human_session_token = generate_human_session_token();
                 let startup_otp = generate_login_otp();
                 let mut pending_otps = HashSet::new();
@@ -318,7 +397,7 @@ async fn main() -> Result<()> {
             workspace,
             include_external,
         } => {
-            let engine = init_engine(cli.data_dir, cli.policy)?;
+            let engine = init_engine(cli.data_dir, cli.policy, cli.wrappers)?;
             let ws = workspace
                 .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
                 .to_string_lossy()
@@ -333,9 +412,19 @@ async fn main() -> Result<()> {
             timeout_ms,
             agent,
             token,
+            wrappers,
+            wrapper_args,
             cmd,
         } => {
             let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            let wrapper_reqs: Vec<WrapperRequest> = wrappers
+                .into_iter()
+                .enumerate()
+                .map(|(i, id)| WrapperRequest {
+                    id,
+                    args: if i == 0 { wrapper_args.clone() } else { vec![] },
+                })
+                .collect();
             let req = SubmitOperationRequest {
                 command: cmd,
                 cwd: Some(cwd.clone()),
@@ -347,6 +436,8 @@ async fn main() -> Result<()> {
                 pty_size: None,
                 locks: vec![],
                 allocate_port_envs: vec![],
+                wrapper: wrapper_reqs.first().cloned(),
+                wrappers: wrapper_reqs,
                 intent: Intent {
                     summary: intent,
                     ..Default::default()
@@ -384,7 +475,7 @@ async fn main() -> Result<()> {
                     return Ok(());
                 }
             }
-            let engine = init_engine(cli.data_dir, cli.policy)?;
+            let engine = init_engine(cli.data_dir, cli.policy, cli.wrappers)?;
             let principal = match effective_agent {
                 Some(agent_name) => Principal::agent(agent_name, None),
                 None => Principal::human(std::env::var("USER").unwrap_or_else(|_| "local".into())),
@@ -425,9 +516,32 @@ async fn main() -> Result<()> {
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }
         }
-        Commands::Ps { all } => {
-            let engine = init_engine(cli.data_dir, cli.policy)?;
-            if all {
+        Commands::Wrappers => {
+            let engine = init_engine(cli.data_dir, cli.policy, cli.wrappers)?;
+            println!("{}", serde_json::to_string_pretty(&engine.wrappers().list())?);
+        }
+        Commands::Ps {
+            all,
+            sys,
+            supervised_only,
+            sort,
+            limit,
+        } => {
+            let engine = init_engine(cli.data_dir, cli.policy, cli.wrappers)?;
+            if sys || supervised_only || sort.is_some() {
+                let human =
+                    Principal::human(std::env::var("USER").unwrap_or_else(|_| "local".into()));
+                let resp = engine.query_ps(
+                    &human,
+                    &PsQuery {
+                        supervised_only,
+                        sort,
+                        limit,
+                        ..Default::default()
+                    },
+                )?;
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+            } else if all {
                 let ops = engine.store.list_operations(None, 50)?;
                 println!("{}", serde_json::to_string_pretty(&ops)?);
             } else {
@@ -435,13 +549,68 @@ async fn main() -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&active)?);
             }
         }
+        Commands::Top {
+            sort_by,
+            limit,
+            supervised_only,
+            sample_ms,
+        } => {
+            let engine = init_engine(cli.data_dir, cli.policy, cli.wrappers)?;
+            let human = Principal::human(std::env::var("USER").unwrap_or_else(|_| "local".into()));
+            let resp = engine.query_top(
+                &human,
+                &TopQuery {
+                    sort_by: Some(sort_by),
+                    limit: Some(limit),
+                    supervised_only,
+                    sample_ms: Some(sample_ms),
+                    ..Default::default()
+                },
+            )?;
+            println!("{}", serde_json::to_string_pretty(&resp)?);
+        }
+        Commands::Lsof {
+            pid,
+            exec_id,
+            kind,
+            path_contains,
+            listening_only,
+            supervised_only,
+            limit,
+        } => {
+            let engine = init_engine(cli.data_dir, cli.policy, cli.wrappers)?;
+            let human = Principal::human(std::env::var("USER").unwrap_or_else(|_| "local".into()));
+            let resp = engine.query_lsof(
+                &human,
+                &LsofQuery {
+                    pid,
+                    exec_id,
+                    kind,
+                    path_contains,
+                    listening_only,
+                    supervised_only,
+                    limit: Some(limit),
+                    ..Default::default()
+                },
+            )?;
+            println!("{}", serde_json::to_string_pretty(&resp)?);
+        }
+        Commands::Proc { pid, include_env } => {
+            let engine = init_engine(cli.data_dir, cli.policy, cli.wrappers)?;
+            let human = Principal::human(std::env::var("USER").unwrap_or_else(|_| "local".into()));
+            let snap = engine.inspect_proc(&human, pid, include_env)?;
+            println!("{}", serde_json::to_string_pretty(&snap)?);
+        }
         Commands::Logs {
             exec_id,
             stderr,
             pty,
+            trace,
         } => {
-            let engine = init_engine(cli.data_dir, cli.policy)?;
-            let stream = if pty {
+            let engine = init_engine(cli.data_dir, cli.policy, cli.wrappers)?;
+            let stream = if trace {
+                LogStream::Trace
+            } else if pty {
                 LogStream::Pty
             } else if stderr {
                 LogStream::Stderr
@@ -455,7 +624,7 @@ async fn main() -> Result<()> {
             io::stdout().write_all(&chunk.data)?;
         }
         Commands::Graph { graph_id } => {
-            let engine = init_engine(cli.data_dir, cli.policy)?;
+            let engine = init_engine(cli.data_dir, cli.policy, cli.wrappers)?;
             let g = engine.store.get_graph(&graph_id)?;
             println!("{}", serde_json::to_string_pretty(&g)?);
         }
@@ -464,6 +633,7 @@ async fn main() -> Result<()> {
             deny,
             note,
             save_rule,
+            require_wrapper,
             yes,
         } => {
             let allow_noninteractive =
@@ -498,6 +668,7 @@ async fn main() -> Result<()> {
                         "approve": !deny,
                         "note": note,
                         "save_rule": save_rule,
+                        "require_wrapper": require_wrapper,
                     }))
                     .send()
                     .await;
@@ -508,25 +679,32 @@ async fn main() -> Result<()> {
                     }
                 }
             }
-            let engine = init_engine(cli.data_dir, cli.policy)?;
+            let engine = init_engine(cli.data_dir, cli.policy, cli.wrappers)?;
             let human = Principal::human(std::env::var("USER").unwrap_or_else(|_| "local".into()));
-            let res = engine.decide_approval(&human, &approval_id, !deny, note, save_rule)?;
+            let res = engine.decide_approval(
+                &human,
+                &approval_id,
+                !deny,
+                note,
+                save_rule,
+                require_wrapper,
+            )?;
             println!("{}", serde_json::to_string_pretty(&res)?);
         }
         Commands::Cancel { op_id } => {
-            let engine = init_engine(cli.data_dir, cli.policy)?;
+            let engine = init_engine(cli.data_dir, cli.policy, cli.wrappers)?;
             let human = Principal::human(std::env::var("USER").unwrap_or_else(|_| "local".into()));
             let op = engine.cancel_operation(&human, &op_id)?;
             println!("{}", serde_json::to_string_pretty(&op)?);
         }
         Commands::Kill { exec_id, signal } => {
-            let engine = init_engine(cli.data_dir, cli.policy)?;
+            let engine = init_engine(cli.data_dir, cli.policy, cli.wrappers)?;
             let human = Principal::human(std::env::var("USER").unwrap_or_else(|_| "local".into()));
             engine.signal_execution(&human, &exec_id, &signal)?;
             println!("{{\"ok\":true}}");
         }
         Commands::Token { principal, session } => {
-            let engine = init_engine(cli.data_dir, cli.policy)?;
+            let engine = init_engine(cli.data_dir, cli.policy, cli.wrappers)?;
             let p = Principal::agent(principal, session.or_else(|| Some(new_id("key"))));
             let raw = new_secret_token("dscr_tok");
             let record = engine.store.store_token_with_meta(&raw, &p, None, "cli")?;
@@ -540,7 +718,7 @@ async fn main() -> Result<()> {
             );
         }
         Commands::Mcp { agent, token } => {
-            let engine = init_engine(cli.data_dir, cli.policy)?;
+            let engine = init_engine(cli.data_dir, cli.policy, cli.wrappers)?;
             let principal = if let Some(ref raw_tok) = token {
                 match engine.store.lookup_token(raw_tok)? {
                     Some(p) if !p.is_human() => p,
@@ -606,7 +784,7 @@ async fn main() -> Result<()> {
                         .context("provider returned no available models; pass --model explicitly")?
                 }
             };
-            let engine = init_engine(cli.data_dir, cli.policy)?;
+            let engine = init_engine(cli.data_dir, cli.policy, cli.wrappers)?;
             let ws = workspace
                 .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
                 .to_string_lossy()
@@ -652,7 +830,7 @@ async fn main() -> Result<()> {
             }
         }
         Commands::Export { workspace, out } => {
-            let engine = init_engine(cli.data_dir, cli.policy)?;
+            let engine = init_engine(cli.data_dir, cli.policy, cli.wrappers)?;
             let bundle = engine.store.export_audit_bundle(workspace.as_deref())?;
             let json = serde_json::to_string_pretty(&bundle)?;
             if let Some(p) = out {

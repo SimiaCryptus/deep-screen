@@ -1,18 +1,25 @@
+pub mod proc_inspect;
+pub mod wrappers;
+
+pub use wrappers::{render_wrapper_command, WrapperRegistry};
+
 use dscr_core::{
-    ActiveExecutionView, DscrError, DscrResult, Execution, ExecutionState, ExternalProcessView,
-    ListeningPort, LogStream, Operation,
+    now_ms, ActiveExecutionView, DscrError, DscrResult, Execution, ExecutionState,
+    ExternalProcessView, ListeningPort, LogStream, LsofQuery, LsofResponse, Operation, Principal,
+    ProcSnapshot, PsQuery, PsResponse, TopQuery, TopResponse, TrackedPidRecord, WrapperDefinition,
+    WrapperMode, WrapperOutputMode, WrapperRequest,
 };
 use dscr_store::Store;
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, oneshot};
 
 const RING_BUFFER_MAX_BYTES: usize = 256 * 1024;
 
@@ -39,9 +46,10 @@ enum InputCmd {
 }
 
 #[allow(dead_code)]
-struct LiveExecution {
+pub(crate) struct LiveExecution {
     pid: u32,
     pgid: u32,
+    pub(crate) sidecar_pids: Mutex<Vec<u32>>,
     interactive: bool,
     owner_principal_id: String,
     controlled_by: Mutex<Option<String>>,
@@ -50,17 +58,34 @@ struct LiveExecution {
     input_tx: Option<mpsc::Sender<InputCmd>>,
 }
 
+struct TraceLaunchPlan {
+    effective_command: Vec<String>,
+    effective_env: BTreeMap<String, String>,
+    watch_trace_file: bool,
+    attach_sidecars: Vec<(WrapperDefinition, WrapperRequest)>,
+}
+
 pub struct Supervisor {
     store: Arc<Store>,
+    wrappers: Arc<WrapperRegistry>,
     live: Arc<Mutex<HashMap<String, Arc<LiveExecution>>>>,
 }
 
 impl Supervisor {
     pub fn new(store: Arc<Store>) -> Self {
+        Self::with_wrappers(store, Arc::new(WrapperRegistry::default()))
+    }
+
+    pub fn with_wrappers(store: Arc<Store>, wrappers: Arc<WrapperRegistry>) -> Self {
         Self {
             store,
+            wrappers,
             live: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    pub fn wrappers(&self) -> &Arc<WrapperRegistry> {
+        &self.wrappers
     }
 
     /// Reconcile any executions left in `starting`/`running` from a previous daemon lifecycle.
@@ -133,7 +158,7 @@ impl Supervisor {
         &self,
         op: Operation,
         exec_id: String,
-        real_env: std::collections::BTreeMap<String, String>,
+        real_env: BTreeMap<String, String>,
         on_settled: F,
     ) -> DscrResult<(u32, u32, Option<u64>)>
     where
@@ -142,29 +167,296 @@ impl Supervisor {
         if op.spec.command.is_empty() {
             return Err(DscrError::InvalidInput("command cannot be empty".into()));
         }
+        let plan = self.build_launch_plan(&op, &exec_id, real_env)?;
         if op.spec.interactive {
-            self.spawn_pty(op, exec_id, real_env, on_settled)
+            self.spawn_pty(op, exec_id, plan, on_settled)
         } else {
-            self.spawn_piped(op, exec_id, real_env, on_settled)
+            self.spawn_piped(op, exec_id, plan, on_settled)
         }
+    }
+
+    fn build_launch_plan(
+        &self,
+        op: &Operation,
+        exec_id: &str,
+        real_env: BTreeMap<String, String>,
+    ) -> DscrResult<TraceLaunchPlan> {
+        let wrappers = op.spec.effective_wrappers();
+        if wrappers.is_empty() {
+            return Ok(TraceLaunchPlan {
+                effective_command: op.spec.command.clone(),
+                effective_env: real_env,
+                watch_trace_file: false,
+                attach_sidecars: Vec::new(),
+            });
+        }
+        let trace_file = self.store.logs().path_for(exec_id, LogStream::Trace);
+        let mut wrap_chain: Vec<(WrapperDefinition, WrapperRequest)> = Vec::new();
+        let mut attach_sidecars: Vec<(WrapperDefinition, WrapperRequest)> = Vec::new();
+        let mut watch_trace_file = false;
+
+        for wreq in wrappers {
+            let def = self.wrappers.resolve_request(&wreq, op.spec.interactive)?;
+            if def.output_mode == WrapperOutputMode::File {
+                watch_trace_file = true;
+            }
+            match def.mode {
+                WrapperMode::Wrap => wrap_chain.push((def, wreq)),
+                WrapperMode::Attach => attach_sidecars.push((def, wreq)),
+            }
+        }
+
+        // Compose Wrap wrappers from innermost (last) to outermost (first):
+        // e.g. [strace, jai_strict] -> strace -f -o <trace> -- jai -m strict -- <command>
+        let mut effective_command = op.spec.command.clone();
+        let mut merged_env = BTreeMap::new();
+        for (def, wreq) in wrap_chain.into_iter().rev() {
+            let rendered = render_wrapper_command(
+                &def,
+                &wreq,
+                &effective_command,
+                &trace_file,
+                &op.spec.cwd,
+                exec_id,
+                &op.id,
+                None,
+            )?;
+            effective_command = rendered.command;
+            for (k, v) in rendered.env {
+                merged_env.insert(k, v);
+            }
+        }
+        for (k, v) in real_env {
+            merged_env.insert(k, v);
+        }
+
+        Ok(TraceLaunchPlan {
+            effective_command,
+            effective_env: merged_env,
+            watch_trace_file,
+            attach_sidecars,
+        })
+    }
+
+    fn start_attach_sidecar(
+        &self,
+        op: &Operation,
+        exec_id: &str,
+        target_pid: u32,
+        def: WrapperDefinition,
+        wreq: WrapperRequest,
+        handle: Arc<LiveExecution>,
+    ) -> Option<(oneshot::Sender<()>, oneshot::Receiver<()>)> {
+        let trace_file = self.store.logs().path_for(exec_id, LogStream::Trace);
+        let Ok(rendered) = render_wrapper_command(
+            &def,
+            &wreq,
+            &op.spec.command,
+            &trace_file,
+            &op.spec.cwd,
+            exec_id,
+            &op.id,
+            Some(target_pid),
+        ) else {
+            return None;
+        };
+        if rendered.command.is_empty() {
+            return None;
+        }
+        let mut cmd = Command::new(&rendered.command[0]);
+        if rendered.command.len() > 1 {
+            cmd.args(&rendered.command[1..]);
+        }
+        cmd.current_dir(&op.spec.cwd);
+        for (k, v) in &rendered.env {
+            cmd.env(k, v);
+        }
+        cmd.stdin(std::process::Stdio::null());
+        if def.output_mode == WrapperOutputMode::Stdio {
+            cmd.stdout(std::process::Stdio::piped());
+            cmd.stderr(std::process::Stdio::piped());
+        } else {
+            cmd.stdout(std::process::Stdio::null());
+            cmd.stderr(std::process::Stdio::null());
+        }
+        #[cfg(unix)]
+        {
+            unsafe {
+                cmd.pre_exec(|| {
+                    if libc::setsid() == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
+        let Ok(mut child) = cmd.spawn() else {
+            return None;
+        };
+        let sidecar_pid = child.id().unwrap_or(0);
+        if sidecar_pid > 0 {
+            handle.sidecar_pids.lock().unwrap().push(sidecar_pid);
+        }
+
+        if def.output_mode == WrapperOutputMode::Stdio {
+            if let Some(mut out) = child.stdout.take() {
+                let store = self.store.clone();
+                let eid = exec_id.to_string();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    while let Ok(n) = out.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        if let Ok(total) = store.logs().append(&eid, LogStream::Trace, &buf[..n]) {
+                            let _ = store.update_execution_bytes(&eid, LogStream::Trace, total);
+                        }
+                    }
+                });
+            }
+            if let Some(mut err) = child.stderr.take() {
+                let store = self.store.clone();
+                let eid = exec_id.to_string();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    while let Ok(n) = err.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        if let Ok(total) = store.logs().append(&eid, LogStream::Trace, &buf[..n]) {
+                            let _ = store.update_execution_bytes(&eid, LogStream::Trace, total);
+                        }
+                    }
+                });
+            }
+        }
+
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let (done_tx, done_rx) = oneshot::channel::<()>();
+        let store = self.store.clone();
+        let eid = exec_id.to_string();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = child.wait() => {}
+                _ = stop_rx => {
+                    if sidecar_pid > 0 {
+                        let _ = send_signal_pgid(sidecar_pid, "SIGINT");
+                    }
+                    if tokio::time::timeout(std::time::Duration::from_millis(1500), child.wait()).await.is_err() {
+                        if sidecar_pid > 0 {
+                            let _ = send_signal_pgid(sidecar_pid, "SIGTERM");
+                        }
+                        if tokio::time::timeout(std::time::Duration::from_millis(500), child.wait()).await.is_err() {
+                            if sidecar_pid > 0 {
+                                let _ = send_signal_pgid(sidecar_pid, "SIGKILL");
+                            }
+                            let _ = child.wait().await;
+                        }
+                    }
+                }
+            }
+            sync_trace_bytes(&store, &eid);
+            let _ = done_tx.send(());
+        });
+        Some((stop_tx, done_rx))
+    }
+
+    fn spawn_trace_file_watcher(&self, exec_id: String) {
+        let store = self.store.clone();
+        let live_map = self.live.clone();
+        tokio::spawn(async move {
+            let mut last_len = 0u64;
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                if let Ok(len) = store.logs().len(&exec_id, LogStream::Trace) {
+                    if len != last_len {
+                        last_len = len;
+                        let _ = store.update_execution_bytes(&exec_id, LogStream::Trace, len);
+                    }
+                }
+                if !live_map.lock().unwrap().contains_key(&exec_id) {
+                    sync_trace_bytes(&store, &exec_id);
+                    break;
+                }
+            }
+        });
+    }
+
+    fn spawn_pid_tracker(
+        &self,
+        exec_id: String,
+        op_id: String,
+        root_pid: u32,
+        handle: Arc<LiveExecution>,
+    ) {
+        if root_pid == 0 {
+            return;
+        }
+        let sidecars = handle.sidecar_pids.lock().unwrap().clone();
+        let ts = now_ms();
+        let _ = self.store.upsert_execution_pid(&TrackedPidRecord {
+            exec_id: exec_id.clone(),
+            op_id: op_id.clone(),
+            pid: root_pid,
+            ppid: Some(std::process::id()),
+            role: "root".into(),
+            comm: String::new(),
+            proc_start_time: lookup_proc_start_time(root_pid),
+            first_seen_ms: ts,
+            last_seen_ms: ts,
+            alive: true,
+        });
+        for spid in sidecars {
+            let _ = self.store.upsert_execution_pid(&TrackedPidRecord {
+                exec_id: exec_id.clone(),
+                op_id: op_id.clone(),
+                pid: spid,
+                ppid: Some(std::process::id()),
+                role: "sidecar".into(),
+                comm: String::new(),
+                proc_start_time: lookup_proc_start_time(spid),
+                first_seen_ms: ts,
+                last_seen_ms: ts,
+                alive: true,
+            });
+        }
+        let store = self.store.clone();
+        let live_map = self.live.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                if !live_map.lock().unwrap().contains_key(&exec_id) {
+                    let _ = store.mark_execution_pids_dead(&exec_id, &[], now_ms());
+                    break;
+                }
+                let spids = handle.sidecar_pids.lock().unwrap().clone();
+                let st = store.clone();
+                let eid = exec_id.clone();
+                let oid = op_id.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    proc_inspect::snapshot_execution_pid_tree(&st, &eid, &oid, root_pid, &spids);
+                })
+                .await;
+            }
+        });
     }
 
     fn spawn_piped<F>(
         &self,
         op: Operation,
         exec_id: String,
-        real_env: std::collections::BTreeMap<String, String>,
+        plan: TraceLaunchPlan,
         on_settled: F,
     ) -> DscrResult<(u32, u32, Option<u64>)>
     where
         F: FnOnce(ExecutionOutcome) + Send + 'static,
     {
-        let mut cmd = Command::new(&op.spec.command[0]);
-        if op.spec.command.len() > 1 {
-            cmd.args(&op.spec.command[1..]);
+        let mut cmd = Command::new(&plan.effective_command[0]);
+        if plan.effective_command.len() > 1 {
+            cmd.args(&plan.effective_command[1..]);
         }
         cmd.current_dir(&op.spec.cwd);
-        for (k, v) in &real_env {
+        for (k, v) in &plan.effective_env {
             cmd.env(k, v);
         }
         cmd.stdin(std::process::Stdio::piped());
@@ -185,7 +477,7 @@ impl Supervisor {
 
         let mut child = cmd
             .spawn()
-            .map_err(|e| DscrError::Process(format!("spawn '{}': {e}", op.spec.command[0])))?;
+            .map_err(|e| DscrError::Process(format!("spawn '{}': {e}", plan.effective_command[0])))?;
         let pid = child.id().unwrap_or(0);
         let pgid = pid;
         let proc_start_time = lookup_proc_start_time(pid);
@@ -200,6 +492,7 @@ impl Supervisor {
         let handle = Arc::new(LiveExecution {
             pid,
             pgid,
+            sidecar_pids: Mutex::new(Vec::new()),
             interactive: false,
             owner_principal_id: op.created_by.clone(),
             controlled_by: Mutex::new(None),
@@ -211,6 +504,19 @@ impl Supervisor {
             .lock()
             .unwrap()
             .insert(exec_id.clone(), handle.clone());
+
+        let sidecar_ctrls: Vec<_> = plan
+            .attach_sidecars
+            .into_iter()
+            .filter_map(|(def, wreq)| {
+                self.start_attach_sidecar(&op, &exec_id, pid, def, wreq, handle.clone())
+            })
+            .collect();
+        let has_trace = plan.watch_trace_file || !sidecar_ctrls.is_empty();
+        if plan.watch_trace_file {
+            self.spawn_trace_file_watcher(exec_id.clone());
+        }
+        self.spawn_pid_tracker(exec_id.clone(), op.id.clone(), pid, handle.clone());
 
         if let Some(mut child_stdin) = stdin {
             tokio::spawn(async move {
@@ -280,6 +586,7 @@ impl Supervisor {
         }
 
         let live_map = self.live.clone();
+        let store_for_wait = self.store.clone();
         let timeout_ms = op.spec.timeout_ms;
         let op_id = op.id.clone();
         let eid = exec_id.clone();
@@ -301,6 +608,14 @@ impl Supervisor {
                 child.wait().await
             };
 
+            for (stop_tx, done_rx) in sidecar_ctrls {
+                let _ = stop_tx.send(());
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(3), done_rx).await;
+            }
+            if has_trace {
+                sync_trace_bytes(&store_for_wait, &eid);
+            }
+            let _ = store_for_wait.mark_execution_pids_dead(&eid, &[], now_ms());
             live_map.lock().unwrap().remove(&eid);
             let outcome = match status_res {
                 Ok(status) => {
@@ -340,7 +655,7 @@ impl Supervisor {
         &self,
         op: Operation,
         exec_id: String,
-        real_env: std::collections::BTreeMap<String, String>,
+        plan: TraceLaunchPlan,
         on_settled: F,
     ) -> DscrResult<(u32, u32, Option<u64>)>
     where
@@ -357,12 +672,12 @@ impl Supervisor {
             })
             .map_err(|e| DscrError::Process(format!("openpty: {e}")))?;
 
-        let mut cmd = CommandBuilder::new(&op.spec.command[0]);
-        if op.spec.command.len() > 1 {
-            cmd.args(&op.spec.command[1..]);
+        let mut cmd = CommandBuilder::new(&plan.effective_command[0]);
+        if plan.effective_command.len() > 1 {
+            cmd.args(&plan.effective_command[1..]);
         }
         cmd.cwd(&op.spec.cwd);
-        for (k, v) in &real_env {
+        for (k, v) in &plan.effective_env {
             cmd.env(k, v);
         }
 
@@ -392,6 +707,7 @@ impl Supervisor {
         let handle = Arc::new(LiveExecution {
             pid,
             pgid,
+            sidecar_pids: Mutex::new(Vec::new()),
             interactive: true,
             owner_principal_id: op.created_by.clone(),
             controlled_by: Mutex::new(None),
@@ -403,6 +719,19 @@ impl Supervisor {
             .lock()
             .unwrap()
             .insert(exec_id.clone(), handle.clone());
+
+        let sidecar_ctrls: Vec<_> = plan
+            .attach_sidecars
+            .into_iter()
+            .filter_map(|(def, wreq)| {
+                self.start_attach_sidecar(&op, &exec_id, pid, def, wreq, handle.clone())
+            })
+            .collect();
+        let has_trace = plan.watch_trace_file || !sidecar_ctrls.is_empty();
+        if plan.watch_trace_file {
+            self.spawn_trace_file_watcher(exec_id.clone());
+        }
+        self.spawn_pid_tracker(exec_id.clone(), op.id.clone(), pid, handle.clone());
 
         // Blocking writer + resize thread
         tokio::task::spawn_blocking(move || {
@@ -459,10 +788,19 @@ impl Supervisor {
 
         // Blocking waiter thread
         let live_map = self.live.clone();
+        let store_for_wait = self.store.clone();
         let op_id = op.id.clone();
         let eid = exec_id.clone();
         tokio::task::spawn_blocking(move || {
             let wait_res = child.wait();
+            for (stop_tx, done_rx) in sidecar_ctrls {
+                let _ = stop_tx.send(());
+                let _ = done_rx.blocking_recv();
+            }
+            if has_trace {
+                sync_trace_bytes(&store_for_wait, &eid);
+            }
+            let _ = store_for_wait.mark_execution_pids_dead(&eid, &[], now_ms());
             live_map.lock().unwrap().remove(&eid);
             let outcome = match wait_res {
                 Ok(status) => {
@@ -583,6 +921,54 @@ impl Supervisor {
         send_signal_pgid(pgid, signal)
     }
 
+    pub fn inspect_proc<F>(
+        &self,
+        principal: &Principal,
+        pid: u32,
+        include_env: bool,
+        redact_env: F,
+    ) -> DscrResult<ProcSnapshot>
+    where
+        F: FnOnce(&BTreeMap<String, String>) -> BTreeMap<String, String>,
+    {
+        proc_inspect::inspect_proc(&self.store, &self.live, principal, pid, include_env, redact_env)
+    }
+
+    pub fn query_ps(&self, principal: &Principal, query: &PsQuery) -> DscrResult<PsResponse> {
+        proc_inspect::query_ps(&self.store, &self.live, principal, query)
+    }
+
+    pub fn query_top(&self, principal: &Principal, query: &TopQuery) -> DscrResult<TopResponse> {
+        proc_inspect::query_top(&self.store, &self.live, principal, query)
+    }
+
+    pub fn query_lsof(&self, principal: &Principal, query: &LsofQuery) -> DscrResult<LsofResponse> {
+        proc_inspect::query_lsof(&self.store, &self.live, principal, query)
+    }
+
+    pub fn refresh_execution_pids(&self, exec_id: &str) -> DscrResult<Vec<TrackedPidRecord>> {
+        let exec = self.store.get_execution(exec_id)?;
+        if exec.state.is_active() {
+            if let Some(root_pid) = exec.pid {
+                let spids = self
+                    .live
+                    .lock()
+                    .unwrap()
+                    .get(exec_id)
+                    .map(|h| h.sidecar_pids.lock().unwrap().clone())
+                    .unwrap_or_default();
+                proc_inspect::snapshot_execution_pid_tree(
+                    &self.store,
+                    exec_id,
+                    &exec.op_id,
+                    root_pid,
+                    &spids,
+                );
+            }
+        }
+        self.store.list_execution_pids(exec_id)
+    }
+
     pub fn enrich_active_and_external(
         &self,
         workspace: &str,
@@ -655,9 +1041,18 @@ impl Supervisor {
                 }
             }
 
-            let controlled_by = live_guard
+            let (controlled_by, sidecar_pids) = live_guard
                 .get(&exec.id)
-                .and_then(|h| h.controlled_by.lock().unwrap().clone());
+                .map(|h| {
+                    (
+                        h.controlled_by.lock().unwrap().clone(),
+                        h.sidecar_pids.lock().unwrap().clone(),
+                    )
+                })
+                .unwrap_or((None, Vec::new()));
+            for spid in sidecar_pids {
+                supervised_pids.insert(spid);
+            }
 
             active_views.push(ActiveExecutionView {
                 execution: exec,
@@ -710,6 +1105,12 @@ impl Supervisor {
         }
 
         (active_views, external)
+    }
+}
+
+fn sync_trace_bytes(store: &Store, exec_id: &str) {
+    if let Ok(len) = store.logs().len(exec_id, LogStream::Trace) {
+        let _ = store.update_execution_bytes(exec_id, LogStream::Trace, len);
     }
 }
 

@@ -10,27 +10,60 @@ interface Props {
 
 export const AuditTimeline: React.FC<Props> = ({ workspace, filter, onFilterChange }) => {
   const [events, setEvents] = useState<EventRecord[]>([]);
+  const [category, setCategory] = useState<'all' | 'operation' | 'execution' | 'policy' | 'pty'>('all');
   const setFilter = onFilterChange;
 
   useEffect(() => {
     void api.pollEvents(0, workspace).then((r) => setEvents([...r.events].reverse()));
   }, [workspace]);
 
-  const filtered = events.filter(
-    (e) =>
+  const filtered = events.filter((e) => {
+    if (category !== 'all') {
+      if (category === 'policy') {
+        if (!e.kind.startsWith('policy.') && !e.kind.includes('approval') && !e.kind.includes('denied')) {
+          return false;
+        }
+      } else if (!e.kind.startsWith(`${category}.`)) {
+        return false;
+      }
+    }
+    return (
       !filter.trim() ||
       e.kind.toLowerCase().includes(filter.toLowerCase()) ||
       e.actor.toLowerCase().includes(filter.toLowerCase()) ||
       JSON.stringify(e.payload).toLowerCase().includes(filter.toLowerCase())
-  );
+    );
+  });
 
   return (
     <div className="dscr-card p-4 space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <h2 className="text-sm font-semibold flex items-center gap-2">
-          <History className="w-4 h-4 text-[var(--accent)]" />
-          Immutable Operational Audit Journal ({filtered.length})
-        </h2>
+        <div className="flex flex-wrap items-center gap-1.5">
+          <History className="w-4 h-4 text-[var(--accent)] mr-1" />
+          {(
+            [
+              { id: 'all' as const, label: 'All Events' },
+              { id: 'operation' as const, label: 'Operations' },
+              { id: 'execution' as const, label: 'Executions' },
+              { id: 'policy' as const, label: 'Policy & Approvals' },
+              { id: 'pty' as const, label: 'PTY' },
+            ] as const
+          ).map((t) => (
+            <button
+              key={t.id}
+              type="button"
+              onClick={() => setCategory(t.id)}
+              className={`text-xs px-2.5 py-1 rounded-md border cursor-pointer ${
+                category === t.id
+                  ? 'bg-[var(--accent)] text-slate-950 border-transparent font-semibold'
+                  : 'border-[var(--border)] bg-[var(--surface-alt)] hover:border-[var(--accent)]'
+              }`}
+            >
+              {t.label}
+            </button>
+          ))}
+          <span className="text-[11px] dscr-muted ml-1">({filtered.length})</span>
+        </div>
         <div className="flex items-center gap-2">
           <input
             value={filter}
@@ -61,7 +94,7 @@ export const AuditTimeline: React.FC<Props> = ({ workspace, filter, onFilterChan
         </div>
       </div>
 
-      <div className="space-y-1.5 max-h-[560px] overflow-auto">
+      <div className="space-y-1.5 max-h-[calc(100vh-14.5rem)] overflow-auto">
         {filtered.map((ev) => (
           <div
             key={ev.seq}
